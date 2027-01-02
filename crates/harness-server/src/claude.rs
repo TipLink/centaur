@@ -818,7 +818,10 @@ impl HarnessServer for ClaudeCodeHarness {
             let mut normalized = Vec::with_capacity(questions.len());
             let mut texts = std::collections::HashSet::new();
             for (index, question) in questions.iter().enumerate() {
-                if !texts.insert(question["question"].as_str().unwrap_or_default()) {
+                // The durable format allows a missing header. The native protocol requires one.
+                if !question["header"].is_string()
+                    || !texts.insert(question["question"].as_str().unwrap_or_default())
+                {
                     return Ok(Some(rejected_question_control(id)?));
                 }
                 let mut question = question.clone();

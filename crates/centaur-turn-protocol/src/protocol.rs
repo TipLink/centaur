@@ -1,7 +1,7 @@
-//! The subset of the Codex App Server protocol that harness-server speaks.
+//! The subset of the Codex App Server protocol that Centaur speaks.
 //!
 //! These types mirror `codex-app-server-protocol` field for field, with only
-//! the variants harness-server uses. `crates/harness-server-conformance`
+//! the variants Centaur uses. `crates/harness-server-conformance`
 //! round-trips them through the upstream types at a pinned Codex revision.
 
 use std::path::PathBuf;

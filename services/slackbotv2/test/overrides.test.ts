@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { SlackFormatConverter } from '@chat-adapter/slack'
 import {
   extractMessageOverrides,
+  interactiveHarnessOptions,
   isHarnessEnabled,
   parseEnabledHarnesses,
   normalizeHarnessOverrides,
@@ -12,6 +13,17 @@ import { createOpenAiMessageOverridesStrategy } from '../src/message-overrides-s
 import type { SlackbotV2Options, SlackbotV2Trace } from '../src/types'
 
 describe('deployment harness allowlist', () => {
+  test('Slack uses only Nanocode with current, older and omitted lists', () => {
+    for (const configured of [undefined, 'nanocode', 'claudecode,codex,nanocode', ' NANOCODE, pi ']) {
+      expect(interactiveHarnessOptions(configured)).toEqual({
+        defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode']
+      })
+    }
+    for (const invalid of ['', 'codex', 'claudecode,amp', 'nanocode,typo']) {
+      expect(() => interactiveHarnessOptions(invalid)).toThrow('SLACKBOTV2_ENABLED_HARNESSES')
+    }
+  })
+
   test('validates configured harnesses and preserves unrestricted deployments', () => {
     expect(parseEnabledHarnesses(undefined)).toBeUndefined()
     expect(isHarnessEnabled('amp')).toBe(true)
@@ -79,10 +91,10 @@ describe('extractMessageOverrides', () => {
     })
   })
 
-  test('model shortcuts set model and imply claude-code', () => {
+  test('model shortcuts select the model without requesting a CLI', () => {
     expect(extractMessageOverrides('--opus fix it')).toEqual({
       cleanedText: 'fix it',
-      harnessType: 'claudecode',
+      harnessType: undefined,
       model: 'claude-opus-5-6',
       reasoning: undefined
     })
@@ -352,7 +364,7 @@ describe('normalizeHarnessOverrides', () => {
   })
 
   test('expands a model alias but does not imply a harness (fields are independent)', () => {
-    // Like `--model opus` (not `--opus`): the alias expands, harness is left to
+    // As with `--opus` and `--model opus`, the alias expands, harness is left to
     // the explicit `harness` field / thread / deployment default.
     expect(normalizeHarnessOverrides({ model: 'opus' })).toEqual({
       harnessType: undefined,
@@ -381,112 +393,37 @@ describe('normalizeHarnessOverrides', () => {
 })
 
 describe('validateStrategyOverrides', () => {
-  for (const model of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
-    test(`accepts ${model} and routes it to Codex`, () => {
-      expect(validateStrategyOverrides({ model, reasoning: 'max' })).toEqual({
-        harnessType: 'codex',
-        model,
-        provider: undefined,
-        reasoning: 'max'
-      })
-      expect(extractMessageOverrides(`--codex --model=${model} -rsn none fix it`)).toEqual({
-        cleanedText: 'fix it',
-        harnessType: 'codex',
-        model,
-        reasoning: 'none'
-      })
+  for (const model of [
+    'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.4-pro', 'gpt-5.5', 'gpt-5.5-pro',
+    'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-6-astra', 'gpt-6-sol',
+    'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6-luna',
+    'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-4-5', 'claude-haiku-5-5',
+    'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-fast', 'claude-opus-5-5',
+    'claude-opus-5-6', 'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5',
+    'gemini-4-hydrogen', 'gemini-4-neon'
+  ]) {
+    test(`selecting ${model} alone leaves the engine unpinned`, () => {
+      for (const reasoning of [undefined, 'high', 'max']) {
+        expect(validateStrategyOverrides({ model, reasoning })).toEqual({
+          harnessType: undefined, model, provider: undefined, reasoning
+        })
+      }
+      const legacy = model.startsWith('gpt-') ? 'codex' : model.startsWith('claude-') ? 'claudecode' : undefined
+      if (legacy) {
+        expect(validateStrategyOverrides({ harness: legacy, model })).toEqual({
+          harnessType: legacy, model, provider: undefined, reasoning: undefined
+        })
+        expect(extractMessageOverrides(`--${legacy} --model=${model} -rsn none fix it`)).toEqual({
+          cleanedText: 'fix it', harnessType: legacy, model, reasoning: 'none'
+        })
+      }
     })
   }
 
-  test('accepts canonical strategy model ids', () => {
-    expect(
-      validateStrategyOverrides({
-        model: 'gpt-5.6-sol',
-        reasoning: 'max'
-      })
-    ).toEqual({
-      harnessType: 'codex',
-      model: 'gpt-5.6-sol',
-      provider: undefined,
-      reasoning: 'max'
-    })
-  })
-
-  test('accepts canonical OpenAI model ids from the model catalog', () => {
-    expect(validateStrategyOverrides({ model: 'gpt-6-astra' })).toEqual({
-      harnessType: 'codex',
-      model: 'gpt-6-astra',
-      provider: undefined,
-      reasoning: undefined
-    })
-    expect(validateStrategyOverrides({ model: 'gpt-5.6-terra' })).toEqual({
-      harnessType: 'codex',
-      model: 'gpt-5.6-terra',
-      provider: undefined,
-      reasoning: undefined
-    })
-    expect(validateStrategyOverrides({ model: 'gpt-5.6-luna' })).toEqual({
-      harnessType: 'codex',
-      model: 'gpt-5.6-luna',
-      provider: undefined,
-      reasoning: undefined
-    })
-    expect(validateStrategyOverrides({ model: 'gpt-5.5-pro' })).toEqual({
-      harnessType: 'codex',
-      model: 'gpt-5.5-pro',
-      provider: undefined,
-      reasoning: undefined
-    })
-  })
-
-  test('canonical strategy model ids imply their compatible harness', () => {
-    expect(validateStrategyOverrides({ model: 'claude-opus-4-7' })).toEqual({
-      harnessType: 'claudecode',
-      model: 'claude-opus-4-7',
-      provider: undefined,
-      reasoning: undefined
-    })
-    expect(
-      validateStrategyOverrides({
-        model: 'claude-opus-4-8'
-      })
-    ).toEqual({
-      harnessType: 'claudecode',
-      model: 'claude-opus-4-8',
-      provider: undefined,
-      reasoning: undefined
-    })
-    expect(validateStrategyOverrides({ model: 'claude-opus-5' })).toEqual({
-      harnessType: 'claudecode',
-      model: 'claude-opus-5',
-      provider: undefined,
-      reasoning: undefined
-    })
-    expect(validateStrategyOverrides({ model: 'claude-opus-5-fast' })).toEqual({
-      harnessType: 'claudecode',
-      model: 'claude-opus-5-fast',
-      provider: undefined,
-      reasoning: undefined
-    })
-    expect(validateStrategyOverrides({ model: 'claude-sonnet-4-6' })).toEqual({
-      harnessType: 'claudecode',
-      model: 'claude-sonnet-4-6',
-      provider: undefined,
-      reasoning: undefined
-    })
-    expect(validateStrategyOverrides({ model: 'claude-sonnet-5' })).toEqual({
-      harnessType: 'claudecode',
-      model: 'claude-sonnet-5',
-      provider: undefined,
-      reasoning: undefined
-    })
-    for (const model of ['claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
-      expect(validateStrategyOverrides({ model })).toEqual({
-        harnessType: 'claudecode',
-        model,
-        provider: undefined,
-        reasoning: undefined
-      })
+  test('Amp-only names still carry a retired engine selection', () => {
+    for (const model of ['deep', 'fast']) {
+      expect(validateStrategyOverrides({ model })).toMatchObject({ harnessType: 'amp', model })
+      expect(validateStrategyOverrides({ harness: 'nanocode', model })).toEqual({})
     }
   })
 
@@ -509,7 +446,7 @@ describe('validateStrategyOverrides', () => {
       provider: undefined,
       reasoning: 'max'
     })
-    expect(validateStrategyOverrides({ model: 'claude-opus-4-8', reasoning: 'max' })).toEqual({
+    expect(validateStrategyOverrides({ harness: 'claudecode', model: 'claude-opus-4-8', reasoning: 'max' })).toEqual({
       harnessType: 'claudecode',
       model: 'claude-opus-4-8',
       provider: undefined,
@@ -521,7 +458,7 @@ describe('validateStrategyOverrides', () => {
       provider: undefined,
       reasoning: undefined
     })
-    expect(validateStrategyOverrides({ model: 'gpt-5.6-sol', reasoning: 'max' })).toEqual({
+    expect(validateStrategyOverrides({ harness: 'codex', model: 'gpt-5.6-sol', reasoning: 'max' })).toEqual({
       harnessType: 'codex',
       model: 'gpt-5.6-sol',
       provider: undefined,
@@ -573,14 +510,6 @@ describe('validateStrategyOverrides', () => {
       })
       expect(validateStrategyOverrides({ harness, model: 'fast' })).toEqual({})
     }
-    for (const model of ['gemini-4-hydrogen', 'gemini-4-neon']) {
-      expect(validateStrategyOverrides({ model, reasoning: 'high' })).toEqual({
-        harnessType: 'nanocode',
-        model,
-        provider: undefined,
-        reasoning: 'high'
-      })
-    }
     for (const harness of ['pi', 'omp']) {
       expect(validateStrategyOverrides({ harness, reasoning: 'none' })).toEqual({
         harnessType: harness,
@@ -608,7 +537,7 @@ describe('messageOverridesForText strategy invocation', () => {
     ).resolves.toEqual({
       cleanedText: 'fix it',
       overrides: {
-        harnessType: 'claudecode',
+        harnessType: undefined,
         model: 'claude-opus-5-6',
         provider: undefined,
         reasoning: undefined
@@ -874,7 +803,7 @@ describe('messageOverridesForText strategy invocation', () => {
     ).resolves.toEqual({
       cleanedText: 'use sol for this',
       overrides: {
-        harnessType: 'codex',
+        harnessType: undefined,
         model: 'gpt-6.2-sol',
         personaId: 'invest',
         provider: undefined,

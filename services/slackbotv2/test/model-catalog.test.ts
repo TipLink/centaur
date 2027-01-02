@@ -28,7 +28,9 @@ describe('configured model selection', () => {
     expect(validateStrategyOverrides({ model: 'atlas-full' })).toMatchObject(expected)
     expect(validateStrategyOverrides({ provider: 'private' })).toMatchObject(expected)
     expect(validateStrategyOverrides({ model: 'atlas-full', provider: 'openrouter' })).toEqual({})
-    expect(extractMessageOverrides('--claude --model atlas test').selectionError).toContain('incompatible')
+    const error = extractMessageOverrides('--claude --model atlas test').selectionError
+    expect(error).toContain('incompatible')
+    expect(error).not.toContain('Codex')
   })
 
   test('does not guess between aliases registered by multiple providers', () => {

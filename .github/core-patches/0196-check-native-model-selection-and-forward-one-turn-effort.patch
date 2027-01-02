@@ -1,0 +1,665 @@
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 2672da847292331b71aff75df9d2a0ba2f514e0d..c248a90ce1d3afab56b9dd6b6771d9dc074f1ac5 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -6277,6 +6277,26 @@ pub(crate) mod tests {
+         assert_eq!(body["reasoning"], "high");
+         check_stream(events(&brain, thread, "exe_3").await, "high");
+ 
++        // A human Slack follow-up keeps the model, but -rsn applies to one turn.
++        let (status, body) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_4",
++                    "tool_token": token,
++                    "metadata": {"slackbot_human": true},
++                    "input_line": {
++                        "type": "user",
++                        "message": {"content": [{"type": "text", "text": "normal effort again"}]}
++                    }
++                }),
++            )
++            .await;
++        assert_eq!(status, 200, "{body}");
++        assert_eq!(body["model"], "gpt-6.3-astra");
++        assert_eq!(body["reasoning"], "low");
++        check_stream(events(&brain, thread, "exe_4").await, "low");
++
+         let effective_effort = |req: &Value| -> Option<String> {
+             req["input"]
+                 .as_array()
+@@ -6291,7 +6311,7 @@ pub(crate) mod tests {
+                 .or_else(|| req["reasoning"]["effort"].as_str().map(str::to_owned))
+         };
+         let recorded = openai_bodies.lock().unwrap();
+-        assert_eq!(recorded.len(), 3, "recorded: {recorded:?}");
++        assert_eq!(recorded.len(), 4, "recorded: {recorded:?}");
+         assert_eq!(recorded[0]["model"], "gpt-6.3-astra");
+         assert_eq!(effective_effort(&recorded[0]).as_deref(), Some("medium"));
+         assert_eq!(recorded[1]["model"], "gpt-6.3-astra");
+@@ -6323,6 +6343,12 @@ pub(crate) mod tests {
+             "turn 3 must keep turn 2 history: {}",
+             recorded[2]
+         );
++        assert_eq!(recorded[3]["model"], "gpt-6.3-astra");
++        assert_eq!(effective_effort(&recorded[3]).as_deref(), Some("low"));
++        assert_eq!(
++            recorded[3]["prompt_cache_key"],
++            recorded[0]["prompt_cache_key"]
++        );
+     }
+ 
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 8724e172700d6a6187e92f54a2c712a39685aeb9..a4bbd63b516b00f98915a14afea2613b24cb0dcb 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -1745,6 +1745,11 @@ impl Thread {
+                         Some(thinking) => {
+                             resolve_thinking(&prior_model, Some(thinking), prior_initial.thinking)
+                         }
++                        // Slack's -rsn is per message. Bot, channel and router
++                        // settings have already supplied any explicit effort.
++                        None if caller_metadata.is_some_and(|m| m["slackbot_human"] == true) => {
++                            resolve_thinking(&prior_model, None, default_thinking)
++                        }
+                         None => prior_initial.thinking,
+                     };
+                     (
+diff --git a/e2e/fakes/slack-fixture.ts b/e2e/fakes/slack-fixture.ts
+index 954b6450b9d838d20a386143b561e383e8d381a4..1a4a65be52963a0d36929ac6576b0d0c789e577a 100644
+--- a/e2e/fakes/slack-fixture.ts
++++ b/e2e/fakes/slack-fixture.ts
+@@ -45,4 +45,5 @@ export const USERS = [USER, USER_B, EXTERNAL_USER]
+ export const CHANNEL = { id: 'CE2E00001', name: 'centaur-e2e' }
+ /** A channel with slackbotv2 channel defaults, set in e2e/infra/values.yaml. */
+ export const DEFAULTS_CHANNEL = { id: 'CE2E00002', name: 'centaur-e2e-defaults' }
+-export const CHANNELS = [CHANNEL, DEFAULTS_CHANNEL]
++export const NATIVE_DEFAULTS_CHANNEL = { id: 'CE2E00003', name: 'centaur-e2e-native-defaults' }
++export const CHANNELS = [CHANNEL, DEFAULTS_CHANNEL, NATIVE_DEFAULTS_CHANNEL]
+diff --git a/e2e/infra/values.yaml b/e2e/infra/values.yaml
+index 89882660f9a8084ebd285c031f23f18e35a7310d..94ddcf9239a2324675f1a36a73101650dadd5c87 100644
+--- a/e2e/infra/values.yaml
++++ b/e2e/infra/values.yaml
+@@ -63,7 +63,7 @@ apiRs:
+     RES_OPTIONS: use-vc
+     SLACK_API_URL: http://fake-slack.centaur-e2e-slack.svc.cluster.local:443/api
+     # A schedule with no harness follows the admitted channel to Brain.
+-    BRAIN_ALLOWED_SLACK_CHANNELS: "CE2E00001,wf:console_workflow"
++    BRAIN_ALLOWED_SLACK_CHANNELS: "CE2E00001,CE2E00003,wf:console_workflow"
+     # Workflows the tests write or remove take effect within a second or two.
+     WORKFLOW_RECONCILE_INTERVAL_SECS: "1"
+     WORKFLOW_REAP_REMOVED_AFTER_TICKS: "1"
+@@ -131,10 +131,10 @@ slackbotv2:
+   extraEnv:
+     RES_OPTIONS: use-vc
+     SLACK_API_URL: http://fake-slack.centaur-e2e-slack.svc.cluster.local:443/api/
+-  # DEFAULTS_CHANNEL in e2e/fakes/slack-fixture.ts; e2e/tests/selection.test.ts
+-  # expects these defaults.
++  # Keep one retired channel alongside the admitted Nanocode channel.
+   channelDefaults:
+     CE2E00002: { persona: eng, harness: claude, model: sonnet, reasoning: high }
++    CE2E00003: { persona: eng, harness: nanocode, model: gpt-6.3-astra, reasoning: high }
+   steeringReactionEnabled: true
+ 
+ networkPolicy:
+diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
+index 7d6e0ab538149b3f332fb34ef49df233bdf614de..12ddcf1d509e1c9539f2281f04e674f91c49f243 100644
+--- a/e2e/lib/index.ts
++++ b/e2e/lib/index.ts
+@@ -4,8 +4,8 @@
+ // model server for what the harness actually asked its provider, and api-rs
+ // and Kubernetes for operator actions and faults.
+ //
+-//   const thread = await slack.mention('--codex hi', model.says('Hello.'))
+-//   const turn = await thread.nextTurn()
++//   const thread = await slack.mention('hi', model.says('Hello.'))
++//   const turn = await thread.nextBrainTurn()
+ //   expect(turn.reply).toBe('Hello.')
+ import { randomUUID } from 'node:crypto'
+ import { afterAll } from 'bun:test'
+@@ -15,6 +15,7 @@ import { BOT, CHANNEL, USER, type SlackUser } from '../fakes/slack-fixture'
+ export {
+   CHANNEL,
+   DEFAULTS_CHANNEL,
++  NATIVE_DEFAULTS_CHANNEL,
+   EXTERNAL_TEAM,
+   EXTERNAL_USER,
+   TEAM,
+@@ -116,6 +117,7 @@ export type Turn = {
+ export type BrainTurn = {
+   /** Text of the turn's one Slack reply. */
+   reply: string
++  context: string
+   execution: Execution
+   /** The api-rs `session.first_token` latency the brain reported, in milliseconds. */
+   firstTokenMs: number
+@@ -132,6 +134,14 @@ export type SlackMessage = {
+   reactions?: Array<{ name: string; users: string[] }>
+ }
+ 
++function replyContext(message: SlackMessage): string {
++  return (message.blocks ?? [])
++    .filter(block => block.type === 'context')
++    .flatMap(block => block.elements ?? [])
++    .map(element => element.text ?? '')
++    .join(' ')
++}
++
+ export type SuggestedPromptsCall = {
+   channel_id: string
+   thread_ts?: string
+@@ -1018,11 +1028,7 @@ export class Thread {
+     const token = this.scripts[index]
+     return {
+       reply: replies[0]!.text ?? '',
+-      context: (replies[0]!.blocks ?? [])
+-        .filter(block => block.type === 'context')
+-        .flatMap(block => block.elements ?? [])
+-        .map(element => element.text ?? '')
+-        .join(' '),
++      context: replyContext(replies[0]!),
+       execution,
+       sandbox,
+       request: token ? (await modelRequests(token))[0] : undefined
+@@ -1094,7 +1100,7 @@ export class Thread {
+     if (replies.length !== 1) {
+       throw new Error(`turn ${index + 1} of ${this.key} produced ${replies.length} replies: ${JSON.stringify(replies)}`)
+     }
+-    return { reply: replies[0]!.text ?? '', execution, firstTokenMs: latencyMs }
++    return { reply: replies[0]!.text ?? '', context: replyContext(replies[0]!), execution, firstTokenMs: latencyMs }
+   }
+ 
+   async nextCancelledExecution(): Promise<Execution> {
+@@ -1207,10 +1213,17 @@ async function modelRequests(token: string): Promise<ModelRequest[]> {
+       Array.isArray(body.input) ? body.input : []
+     const update = input.findLast(item =>
+       item?.type === 'configuration_update' && typeof item.reasoning?.effort === 'string')
++    // Claude uses a system message for inline effort updates.
++    const messages: Array<{ role?: string; output_config?: { effort?: string } }> =
++      Array.isArray(body.messages) ? body.messages : []
++    const system = messages.findLast(item =>
++      item?.role === 'system' && typeof item.output_config?.effort === 'string')
+     const history = conversation as Array<{ role?: string; content?: unknown }>
+     return {
+       ...request,
+-      effort: update?.reasoning?.effort ?? body.reasoning?.effort ?? body.output_config?.effort,
++      effort: request.provider === 'anthropic'
++        ? system?.output_config?.effort ?? body.output_config?.effort
++        : update?.reasoning?.effort ?? body.reasoning?.effort,
+       userText: lastBlockText(history.filter(item => item.role === 'user').at(-1)?.content),
+       userMessage: contentText(history.filter(item => item.role === 'user').at(-1)?.content),
+       assistantTurns: history
+diff --git a/e2e/tests/native-routing.test.ts b/e2e/tests/native-routing.test.ts
+index 39a0363ed7af100a076c1f972820c187cf391352..3dd1a13144135d40700806958fab54492432baf4 100644
+--- a/e2e/tests/native-routing.test.ts
++++ b/e2e/tests/native-routing.test.ts
+@@ -62,7 +62,10 @@ test('a flag cannot admit a channel still assigned to a retired harness', async
+   expect(await db`select 1 from sessions where thread_key = ${thread.key}`).toHaveLength(0)
+ }, turnTimeoutMs)
+ 
+-for (const flag of ['--claude', '--codex']) {
++for (const flag of [
++  '--claude', '--codex', '--amp', '--pi', '--omp', '--hermes', '--claude --opus', '--meta', '--bedrock',
++  '--nanocode --claude', '--codex --nanocode', '--nanocode --meta', '--provider fixture --nanocode'
++]) {
+   test(`${flag} cannot start a CLI session or silently switch models`, async () => {
+     const script = model.says('This request must never reach the provider.')
+     const thread = await slack.mention(`${flag} Hello.`, script)
+diff --git a/e2e/tests/selection.test.ts b/e2e/tests/selection.test.ts
+index c02b0422aeb8f13c8bfd320fe84993d746105dc1..bd1bb0f68cd9cf35b829f12050c1068ddfc6645c 100644
+--- a/e2e/tests/selection.test.ts
++++ b/e2e/tests/selection.test.ts
+@@ -1,170 +1,137 @@
+-// Harness, model, reasoning, and persona selection across a Slack thread,
+-// following the rules in services/slackbotv2/src/overrides.ts and
+-// channel-defaults.ts: a harness flag picks the harness and resets the model;
+-// harness and model stick to the thread until another explicit flag moves
+-// them; reasoning effort applies to one turn; the persona is pinned when the
+-// thread's session is created; a channel default sits below every flag; flags
+-// never reach the model. Each step checks what actually ran: the sandbox's
+-// harness, and the model, effort, and persona prompt the provider was given.
++// The fixture uses the chart's Brain defaults. Assert what reached each
++// provider, what Slack displayed and which session owns every turn.
+ import { expect, test } from 'bun:test'
+-import claudeSettings from '../../harness/claude/settings.json'
+-import codexConfig from '../../harness/codex/config.toml'
+ import {
+-  DEFAULTS_CHANNEL,
++  NATIVE_DEFAULTS_CHANNEL,
++  db,
+   model,
+-  releaseSandboxesAfterAll,
+   slack,
+   turnTimeoutMs,
+   type Channel,
+-  type ModelRequest,
+-  type Thread,
+-  type Turn
++  type Thread
+ } from '../lib'
+ 
+-releaseSandboxesAfterAll()
+-
+-const CODEX_MODEL = (codexConfig as { model: string }).model
+-const CODEX_EFFORT = (codexConfig as { model_reasoning_effort: string }).model_reasoning_effort
+-const CLAUDE_MODEL = claudeSettings.model
+-// Claude Code picks its default effort per model; this is its choice for the
+-// baked model. Steps on other Claude models leave effort unchecked.
+-const CLAUDE_EFFORT = 'high'
+-// Deployed personas, each recognized by the first line of its prompt.
+-const PERSONA_HEADINGS: Record<string, string> = {
+-  eng: (await Bun.file(new URL('../../tools/personas/eng/PROMPT.md', import.meta.url)).text()).split('\n')[0]!
+-}
++const eng = (await Bun.file(new URL('../../tools/personas/eng/PROMPT.md', import.meta.url)).text()).split('\n')[0]!
++const luna = 'gpt-6-luna'
++const astra = 'gpt-6.3-astra'
++const terra = 'gpt-6.1-terra'
++const sonnet = 'claude-sonnet-5-5'
+ 
+ type Step = {
+   say: string
+-  harness: 'codex' | 'claudecode'
+   model: string
+-  /** Effort the provider was asked for; omitted when the harness picks it. */
+-  effort?: string
+-  /** Whether this turn ran in the previous turn's sandbox. Omitted on the first turn. */
+-  sandbox?: 'same' | 'new'
+-  /** Earlier answers the harness must still hold in its own session this turn. */
+-  sees?: number[]
+-  /** Persona whose prompt the model was given; omitted when none. */
+-  persona?: string
+-  /** Warning shown under the reply; omitted when none. */
++  effort: string
+   notice?: string
+-  /** Response metadata under the reply (model · harness · effort); slackbotv2 shows it on a thread's first reply. */
+   footer?: string
+ }
+ 
+ type Scenario = {
+-  /** Where the thread runs; DEFAULTS_CHANNEL carries the channel defaults in e2e/infra/values.yaml. */
+   channel?: Channel
++  persona?: 'eng'
+   steps: Step[]
+ }
+ 
+ const scenarios: Record<string, Scenario> = {
+-  'no flag runs the deployment default': {
+-    steps: [{ say: 'hello', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, footer: 'Astra 6.3 · Codex · Medium' }]
+-  },
+-  'a harness flag sticks to the thread': {
+-    steps: [
+-      { say: '--claude hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, footer: 'Opus 5.6 · Claude Code' },
+-      { say: 'again', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'same', sees: [1] }
+-    ]
++  'no flag runs the Brain default': {
++    steps: [{ say: 'hello', model: luna, effort: 'low', footer: 'Luna 6 · Nanocode · Low' }]
+   },
+-  'a harness flag on a follow-up switches the thread': {
++  'an explicit Nanocode selection stays on the same thread': {
+     steps: [
+-      { say: '--codex hello', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT },
+-      { say: '--claude switch', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'new' },
+-      { say: 'again', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'same', sees: [2] }
++      { say: '--nanocode hello', model: luna, effort: 'low' },
++      { say: 'again', model: luna, effort: 'low' }
+     ]
+   },
+   'a model flag sticks to the thread': {
+     steps: [
+-      { say: '--codex --model gpt-6.1-terra hello', harness: 'codex', model: 'gpt-6.1-terra', effort: CODEX_EFFORT, footer: 'Terra 6.1 · Codex · Medium' },
+-      { say: 'again', harness: 'codex', model: 'gpt-6.1-terra', effort: CODEX_EFFORT, sandbox: 'same' }
+-    ]
+-  },
+-  'a harness switch drops the sticky model': {
+-    steps: [
+-      { say: '--codex --model gpt-5.4 hello', harness: 'codex', model: 'gpt-5.4', effort: CODEX_EFFORT },
+-      { say: '--claude switch', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'new' },
+-      { say: '--codex back', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, sandbox: 'new' }
++      { say: '--model gpt-6.1-terra hello', model: terra, effort: 'low', footer: 'Terra 6.1 · Nanocode · Low' },
++      { say: 'again', model: terra, effort: 'low' }
+     ]
+   },
+-  'a Claude model shortcut picks the harness and model': {
++  'changing models keeps earlier assistant turns': {
+     steps: [
+-      { say: '--sonnet hello', harness: 'claudecode', model: 'claude-sonnet-5-5', footer: 'Sonnet 5.5 · Claude Code' },
+-      { say: 'again', harness: 'claudecode', model: 'claude-sonnet-5-5', sandbox: 'same' }
++      { say: '--model gpt-6.1-terra hello', model: terra, effort: 'low' },
++      { say: '--model gpt-6.3-astra switch', model: astra, effort: 'low' },
++      { say: 'again', model: astra, effort: 'low' }
+     ]
+   },
+   'a Claude alias works as a --model value': {
+-    steps: [{ say: '--claude --model sonnet hello', harness: 'claudecode', model: 'claude-sonnet-5-5' }]
++    steps: [{ say: '--model sonnet hello', model: sonnet, effort: 'low', footer: 'Sonnet 5.5 · Nanocode · Low' }]
+   },
+-  'claude reasoning effort applies to one turn': {
++  'changing model providers leaves the persona and thread intact': {
++    persona: 'eng',
+     steps: [
+-      { say: '--claude -rsn low hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: 'low', footer: 'Opus 5.6 · Claude Code · Low' },
+-      { say: 'again', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'same' }
++      { say: '--persona=eng --model gpt-6.3-astra hello', model: astra, effort: 'low' },
++      { say: '--sonnet switch', model: sonnet, effort: 'low' },
++      { say: '--model gpt-6.1-terra switch back', model: terra, effort: 'low' }
+     ]
+   },
+-  'an effort the model does not support is not sent': {
++  'reasoning effort applies to one turn on the default model': {
+     steps: [
+-      { say: '--codex --model gpt-5.4-pro -rsn low hello', harness: 'codex', model: 'gpt-5.4-pro', effort: CODEX_EFFORT }
++      { say: '-rsn high hello', model: luna, effort: 'high', footer: 'Luna 6 · Nanocode · High' },
++      { say: 'again', model: luna, effort: 'low' }
+     ]
+   },
+-  'a persona flag sticks to the thread alongside a harness flag': {
++  'Claude reasoning effort applies to one turn': {
+     steps: [
+-      { say: '--claude --persona=eng hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, persona: 'eng' },
+-      { say: 'again', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, persona: 'eng', sandbox: 'same', sees: [1] }
++      { say: '--sonnet -rsn high hello', model: sonnet, effort: 'high', footer: 'Sonnet 5.5 · Nanocode · High' },
++      { say: 'again', model: sonnet, effort: 'low' },
++      { say: '-rsn medium review', model: sonnet, effort: 'medium' },
++      { say: 'continue', model: sonnet, effort: 'low' }
+     ]
+   },
+-  'a later persona flag does not move the pinned persona': {
++  'an unsupported effort does not reach the model': {
++    steps: [{ say: '--model gpt-6.3-astra -rsn minimal hello', model: astra, effort: 'low' }]
++  },
++  'a persona flag sticks to the thread alongside the harness flag': {
++    persona: 'eng',
+     steps: [
+-      { say: '--codex --persona=eng hello', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng' },
+-      { say: '--persona=missing again', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng', sandbox: 'same' }
++      { say: '--nanocode --persona=eng hello', model: luna, effort: 'low' },
++      { say: 'again', model: luna, effort: 'low' }
+     ]
+   },
+-  'a harness switch keeps the pinned persona': {
++  'a later flag does not replace the pinned persona': {
++    persona: 'eng',
+     steps: [
+-      { say: '--codex --persona=eng hello', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng' },
+-      { say: '--claude switch', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, persona: 'eng', sandbox: 'new' }
++      { say: '--persona=eng hello', model: luna, effort: 'low' },
++      { say: '--persona=missing again', model: luna, effort: 'low' }
+     ]
+   },
+   'an unavailable persona continues without one': {
+-    steps: [
+-      {
+-        say: '--codex --persona=missing hello',
+-        harness: 'codex',
+-        model: CODEX_MODEL,
+-        effort: CODEX_EFFORT,
+-        notice: 'Persona "missing" isn\'t available. Continuing without a persona.'
+-      }
+-    ]
++    steps: [{
++      say: '--persona=missing hello',
++      model: luna,
++      effort: 'low',
++      notice: 'Persona "missing" isn\'t available. Continuing without a persona.'
++    }]
+   },
+-  'a channel default picks the persona, harness, and model': {
+-    channel: DEFAULTS_CHANNEL,
++  'a channel default picks the persona, model and effort': {
++    channel: NATIVE_DEFAULTS_CHANNEL,
++    persona: 'eng',
+     steps: [
+-      { say: 'hello', harness: 'claudecode', model: 'claude-sonnet-5-5', persona: 'eng', footer: 'Sonnet 5.5 · Claude Code · High' },
+-      { say: 'again', harness: 'claudecode', model: 'claude-sonnet-5-5', persona: 'eng', sandbox: 'same', sees: [1] }
++      { say: 'hello', model: astra, effort: 'high', footer: 'Astra 6.3 · Nanocode · High' },
++      { say: 'again', model: astra, effort: 'high' }
+     ]
+   },
+-  'flags beat the channel default': {
+-    channel: DEFAULTS_CHANNEL,
++  'model and effort flags beat the channel default': {
++    channel: NATIVE_DEFAULTS_CHANNEL,
++    persona: 'eng',
+     steps: [
+-      { say: '--codex --model gpt-5.4 -rsn low hello', harness: 'codex', model: 'gpt-5.4', effort: 'low', persona: 'eng' }
++      { say: '--model gpt-6.1-terra -rsn low hello', model: terra, effort: 'low' },
++      { say: 'again', model: terra, effort: 'high' }
+     ]
+   },
+-  'a harness switch keeps the persona and uses the selected harness defaults': {
+-    channel: DEFAULTS_CHANNEL,
++  'the channel effort resumes after a one-turn override': {
++    channel: NATIVE_DEFAULTS_CHANNEL,
++    persona: 'eng',
+     steps: [
+-      { say: '--codex hello', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng' },
+-      { say: 'again', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng', sandbox: 'same' },
+-      { say: '-rsn high investigate', harness: 'codex', model: CODEX_MODEL, effort: 'high', persona: 'eng', sandbox: 'same' },
+-      { say: 'continue', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng', sandbox: 'same' }
++      { say: 'hello', model: astra, effort: 'high' },
++      { say: 'again', model: astra, effort: 'high' },
++      { say: '-rsn medium investigate', model: astra, effort: 'medium' },
++      { say: 'continue', model: astra, effort: 'high' }
+     ]
+   }
+ }
+ 
+-function personaIn(request: ModelRequest | undefined): string | undefined {
+-  return Object.entries(PERSONA_HEADINGS).find(([, heading]) => request?.prompt.includes(heading))?.[0]
+-}
+-
+ /** The warning segment of a reply's context line, as slackbotv2 renders it. */
+ function noticeIn(context: string): string | undefined {
+   return context.match(/:warning: (.+?)(?: · |$)/)?.[1]
+@@ -178,34 +145,39 @@ function footerIn(context: string): string {
+ for (const [name, scenario] of Object.entries(scenarios)) {
+   test.concurrent(name, async () => {
+     let thread: Thread | undefined
+-    const turns: Turn[] = []
++    const answers: string[] = []
+     for (const [index, step] of scenario.steps.entries()) {
+       const answer = model.says(`Answer ${index + 1}.`)
+       if (thread) await thread.mention(step.say, answer)
+       else thread = await slack.mention(step.say, answer, { channel: scenario.channel })
+-      const turn = await thread.nextTurn()
+-      const request = turn.request
+-      // Each check carries the step, so a failure says which turn broke.
++      const turn = await thread.nextBrainTurn()
+       const check = (actual: unknown, expected: unknown) =>
+         expect({ step: step.say, actual }).toEqual({ step: step.say, actual: expected })
+-
++      check(turn.execution.status, 'completed')
+       check(turn.reply, answer.text)
+-      check(turn.sandbox.harness, step.harness)
+-      check(request?.model, step.model)
+-      if (step.effort) check(request?.effort, step.effort)
+-      if (step.sandbox) check(turn.sandbox.id === turns.at(-1)?.sandbox.id ? 'same' : 'new', step.sandbox)
+-      check(personaIn(request), step.persona)
++      const requests = await model.requests(answer)
++      check(requests.length, 1)
++      const request = requests[0]!
++      check(request.provider, step.model === sonnet ? 'anthropic' : 'openai')
++      check(request.model, step.model)
++      check(request.effort, step.effort)
++      check(request.prompt.includes(eng), scenario.persona === 'eng')
+       check(noticeIn(turn.context), step.notice)
+       if (step.footer) check(footerIn(turn.context), step.footer)
+       for (const flag of step.say.split(' ').filter(word => word.startsWith('-'))) {
+-        check(request?.userText.includes(flag), false)
+-      }
+-      // Only assistant turns prove the harness kept its session; slackbotv2
+-      // also quotes earlier Slack messages into each turn.
+-      for (const earlier of step.sees ?? []) {
+-        check(request?.assistantTurns.includes(`Answer ${earlier}.`), true)
++        check(request.userText.includes(flag), false)
+       }
+-      turns.push(turn)
++      // Slack also quotes answers in the user message. Only assistant turns
++      // prove that the provider saw the history as part of the same session.
++      check(request.assistantTurns, answers)
++      answers.push(answer.text)
++      const [session] = await db`
++        select persona_id, harness_type, sandbox_id from sessions where thread_key = ${thread.key}`
++      check(session?.persona_id, scenario.persona ?? null)
++      check(session?.harness_type, 'nanocode')
++      check(session?.sandbox_id, null)
+     }
++    expect(await thread!.sandboxes()).toHaveLength(0)
++    expect(await db`select 1 from session_executions where thread_key = ${thread!.key}`).toHaveLength(0)
+   }, scenario.steps.length * turnTimeoutMs)
+ }
+diff --git a/services/slackbotv2/src/overrides.ts b/services/slackbotv2/src/overrides.ts
+index 2456f323a8a5d058894b00b904e961af12bb79ea..83b2568ecef0d0e73730b00915bf5b22b7cbddda 100644
+--- a/services/slackbotv2/src/overrides.ts
++++ b/services/slackbotv2/src/overrides.ts
+@@ -188,7 +188,9 @@ export function extractMessageOverrides(text: string): MessageOverrides {
+   for (const [flag, harness] of Object.entries(HARNESS_FLAGS)) {
+     const match = flagPattern(flag).exec(cleaned)
+     if (!match) continue
+-    harnessType = harness
++    // Keep a retired selection visible to admission even if a second
++    // flag requests Nanocode. Flag order must not silently change agents.
++    if (!harnessType || harness !== 'nanocode') harnessType = harness
+     cleaned = stripMatch(cleaned, match)
+   }
+ 
+@@ -203,7 +205,7 @@ export function extractMessageOverrides(text: string): MessageOverrides {
+     const match = flagPattern(flag).exec(cleaned)
+     if (!match) continue
+     provider ??= mapping.provider
+-    harnessType ??= mapping.harnessType
++    harnessType = mapping.harnessType
+     model ??= mapping.model
+     cleaned = stripMatch(cleaned, match)
+   }
+@@ -422,7 +424,7 @@ function resolveConfiguredSelection(overrides: HarnessOverrides, explicit = fals
+   if (candidates.length === 0) return overrides
+   const model = findConfiguredModel(overrides.model, overrides.provider)
+   if (!model || (overrides.harnessType && overrides.harnessType !== 'codex')) {
+-    return explicit ? { selectionError: 'That model selection is ambiguous or incompatible with the requested provider or harness. Choose its configured provider and use the Codex harness.' } : {}
++    return explicit ? { selectionError: 'That model selection is ambiguous or incompatible with the requested provider or harness. Choose a model available in this chat.' } : {}
+   }
+   return { ...overrides, harnessType: 'codex', model: model.id, provider: model.provider }
+ }
+diff --git a/services/slackbotv2/src/response-context.ts b/services/slackbotv2/src/response-context.ts
+index 5dedeb7051ba6f116429b74efcb562cf3e8091cd..da4fe5b69d630bd205a6effe6c408f76b465c7ca 100644
+--- a/services/slackbotv2/src/response-context.ts
++++ b/services/slackbotv2/src/response-context.ts
+@@ -53,10 +53,13 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
+ ])
+ const GEMINI_4_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
+ const GEMINI_3_FLASH_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
+-// Claude Code `effortLevel` values; applied per turn by the harness server.
+-const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
++// Effort levels shared by the Claude adapter and the native Claude models below.
++const CLAUDE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
+ // Match the exact Claude model IDs accepted by the Nanocode backend.
+-const NANOCODE_FABLE_MODELS = new Set(['claude-fable-5-1', 'claude-fable-5-2', 'claude-fable-5-5'])
++const NANOCODE_CLAUDE_MODELS = new Set([
++  'claude-fable-5-1', 'claude-fable-5-2', 'claude-fable-5-5',
++  'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5'
++])
+ // Pi thinking levels (`none` runs with thinking off); applied per turn by the
+ // harness server. Pi clamps a level to what the selected model supports.
+ // OMP uses the same levels.
+@@ -175,7 +178,7 @@ export function reasoningForModel(
+     const supported =
+       Object.entries(CLAUDE_REASONING_EFFORTS_BY_MODEL).find(
+         ([modelId]) => selectedModel === modelId || selectedModel?.startsWith(`${modelId}-20`)
+-      )?.[1] ?? CLAUDE_CODE_REASONING_EFFORTS
++      )?.[1] ?? CLAUDE_REASONING_EFFORTS
+     return effort && supported.has(effort) ? effort : undefined
+   }
+   if (harness === 'pi' || harness === 'omp') {
+@@ -183,10 +186,17 @@ export function reasoningForModel(
+   }
+   if (!selectedModel || !effort) return undefined
+   if (harness !== 'codex' && harness !== 'nanocode') return undefined
+-  if (harness === 'nanocode' && model && NANOCODE_FABLE_MODELS.has(model.trim())) {
+-    return CLAUDE_CODE_REASONING_EFFORTS.has(effort) ? effort : undefined
++  if (harness === 'nanocode' && model && NANOCODE_CLAUDE_MODELS.has(model.trim())) {
++    if (model.trim() === 'claude-haiku-5-5' && effort === 'none') return effort
++    return CLAUDE_REASONING_EFFORTS.has(effort) ? effort : undefined
+   }
+   if (harness === 'nanocode') {
++    // Brain may be configured with a short model name (the chart defaults
++    // to luna). Preserve the exact effort set of its resolved model.
++    if (selectedModel === 'luna') return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
++    if (['astra', 'sol', 'terra'].includes(selectedModel)) {
++      return GPT_6_ULTRA_REASONING_EFFORTS.has(effort) ? effort : undefined
++    }
+     const bareModel = selectedModel.replace(/^(?:google|antigravity)\//, '')
+     if (
+       bareModel === 'neon' ||
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index d06872e2b164294364b80b726b0f568b331715ab..1c326e2f3197a6a3a6a514eb3079d40aba72e955 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -1103,7 +1103,11 @@ describe('slackbotv2', () => {
+     expectSlackRenderedReply(renderedReplies[0]!, 'Executed request 1.')
+   })
+ 
+-  for (const scenario of ['--claude', '--codex', '--amp', '--hermes', '--pi', '--omp', '--claude --opus', 'sticky thread', 'channel default', 'channel override']) {
++  for (const scenario of [
++    '--claude', '--codex', '--amp', '--hermes', '--pi', '--omp', '--claude --opus',
++    '--nanocode --claude', '--codex --nanocode', '--nanocode --meta', '--provider fixture --nanocode',
++    'sticky thread', 'channel default', 'channel override'
++  ]) {
+     it(`keeps a single-harness deployment off a retired ${scenario} without restarting`, async () => {
+       const state = createMemoryState()
+       await state.connect()
+diff --git a/services/slackbotv2/test/model-catalog.test.ts b/services/slackbotv2/test/model-catalog.test.ts
+index 1f3b0a13d234ce00e57e7f0650dd8f5f058bc9b5..e3446c4d95dd5e2924dc0c2298a9718fa9dfc42a 100644
+--- a/services/slackbotv2/test/model-catalog.test.ts
++++ b/services/slackbotv2/test/model-catalog.test.ts
+@@ -28,7 +28,9 @@ describe('configured model selection', () => {
+     expect(validateStrategyOverrides({ model: 'atlas-full' })).toMatchObject(expected)
+     expect(validateStrategyOverrides({ provider: 'private' })).toMatchObject(expected)
+     expect(validateStrategyOverrides({ model: 'atlas-full', provider: 'openrouter' })).toEqual({})
+-    expect(extractMessageOverrides('--claude --model atlas test').selectionError).toContain('incompatible')
++    const error = extractMessageOverrides('--claude --model atlas test').selectionError
++    expect(error).toContain('incompatible')
++    expect(error).not.toContain('Codex')
+   })
+ 
+   test('does not guess between aliases registered by multiple providers', () => {
+diff --git a/services/slackbotv2/test/response-context.test.ts b/services/slackbotv2/test/response-context.test.ts
+index 8cd71f8cf4cc031c29815b0fce33bf9c01507bba..6d0f4cb7a1882a4e588e84c051fc2594b2b9efd2 100644
+--- a/services/slackbotv2/test/response-context.test.ts
++++ b/services/slackbotv2/test/response-context.test.ts
+@@ -88,12 +88,30 @@ describe('reasoningForModel', () => {
+     }
+   })
+ 
+-  test('forwards only supported Nanocode Fable efforts without widening Codex', () => {
+-    for (const model of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5']) {
++  test('applies the same effort rules to Brain model aliases and full IDs', () => {
++    for (const [alias, id] of [
++      ['luna', 'gpt-6-luna'],
++      ['terra', 'gpt-6.1-terra'],
++      ['astra', 'gpt-6.2-astra'],
++      ['sol', 'gpt-6.2-sol']
++    ] as const) {
++      for (const effort of allEfforts) {
++        expect(reasoningForModel('nanocode', alias, effort)).toBe(reasoningForModel('nanocode', id, effort))
++      }
++      expect(reasoningForModel('codex', alias, 'medium')).toBeUndefined()
++    }
++  })
++
++  test('forwards only supported Nanocode Claude efforts without widening Codex', () => {
++    for (const model of [
++      'claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5',
++      'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5'
++    ]) {
+       for (const effort of ['medium', 'high', 'low', 'xhigh', 'max']) {
+         expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
+       }
+-      for (const effort of ['none', 'minimal', 'ultra']) {
++      expect(reasoningForModel('nanocode', model, 'none')).toBe(model === 'claude-haiku-5-5' ? 'none' : undefined)
++      for (const effort of ['minimal', 'ultra']) {
+         expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
+       }
+       expect(reasoningForModel('codex', model, 'medium')).toBeUndefined()

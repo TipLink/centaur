@@ -1,0 +1,623 @@
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 29e9eeb49845e1fd2f7df73d029c6fd88f264aef..cc20d6b46640b5139aeaea80c3aa84f95f71e340 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -751,6 +751,71 @@ async fn native_sessions_belong_to_one_verified_person() {
+         .await;
+ }
+ 
++#[tokio::test]
++async fn live_chat_commands_have_one_placement_and_one_verified_author() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let command = |id: &str| {
++        let input = json!({"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"hi"}]}});
++        json!({
++            "messages":[{"client_message_id":id,"role":"user","parts":[{"type":"text","text":"hi"}]}],
++            "start":{"idempotency_key":id,"input_lines":[input.to_string()],
++                "metadata":{"requester_principal_foreign_id":f.grace.principal,"supports_user_input":true}}
++        })
++    };
++    let path = f.slack("/messages");
++    let mut mismatch = command("different");
++    mismatch["start"]["idempotency_key"] = json!("wrong");
++    f.as_person(&f.ada, &path, Some(&mismatch), StatusCode::BAD_REQUEST)
++        .await;
++    let mut extra = command("extra");
++    extra["messages"]
++        .as_array_mut()
++        .unwrap()
++        .push(command("another")["messages"][0].clone());
++    f.as_person(&f.ada, &path, Some(&extra), StatusCode::BAD_REQUEST)
++        .await;
++    f.as_person(
++        &f.ada,
++        &path,
++        Some(&command("choice_private")),
++        StatusCode::FORBIDDEN,
++    )
++    .await;
++    let key = ThreadKey::parse(&f.slack_key).unwrap();
++    assert!(f.store.list_messages(&key).await.unwrap().is_empty());
++    let started = f.as_person(&f.ada, &path, Some(&command("one")), OK).await;
++    assert_eq!(started["steering"]["status"], "no_active_execution");
++    assert_eq!(started["execution"]["created"], true);
++    let turn = f.last_brain_call("turns");
++    assert_eq!(turn["metadata"]["turn_speaker"], f.ada.principal);
++    assert!(
++        f.grants
++            .verify(turn["tool_token"].as_str().unwrap())
++            .unwrap()
++            .requester
++            .is_none()
++    );
++    // A saved start is never offered to a different active execution.
++    *f.status.lock().unwrap() = json!({"running":"exe_other","queued":[],"receipt":{
++        "kind":"start","client_message_id":"one","started_by_api_client":true
++    }});
++    let replay = f.as_person(&f.ada, &path, Some(&command("one")), OK).await;
++    assert!(replay.get("execution").is_none());
++    assert_eq!(replay["message_ids"], started["message_ids"]);
++    assert_eq!(replay["steering"]["execution_id"], turn["request_id"]);
++    assert_eq!(
++        f.brain
++            .lock()
++            .unwrap()
++            .iter()
++            .filter(|(name, _)| name == "turns")
++            .count(),
++        1
++    );
++}
++
+ #[tokio::test]
+ async fn slack_turns_carry_the_verified_requester_and_never_client_claims() {
+     let Some(f) = Fixture::new().await else {
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 60195f61d1f2be8aaebb42f364ffa58f1a3cae2e..db78d15e307237a8bd5d05aed4382e9e054481bc 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -1237,6 +1237,60 @@ fn magnify_note(
+     }))
+ }
+ 
++// The user message has one identity on both paths. Slack can include passive
++// history and a richer start prompt, but neither gets a separate command ID.
++fn validate_chat_command(
++    key: &ThreadKey,
++    caller: &AuthenticatedCaller,
++    messages: &[centaur_session_core::SessionMessageInput],
++    start: &ExecuteSessionRequest,
++) -> Result<(), ApiError> {
++    if !(is_slackbot(caller, key)
++        || (caller.class() == CallerClass::ApiClient
++            && (is_native_chat(key) || key.as_str().starts_with("slack:"))))
++        || continuation_app(start)?.is_some()
++    {
++        return Err(ApiError::Forbidden("ordinary chat input required".into()));
++    }
++    let invalid =
++        || ApiError::BadRequest("one live input with a matching message id is required".into());
++    let mut live = messages
++        .iter()
++        .filter(|m| centaur_session_runtime::live_input(m));
++    let message = live.next().ok_or_else(invalid)?;
++    let id = message
++        .client_message_id
++        .as_deref()
++        .filter(|id| !id.trim().is_empty())
++        .ok_or_else(invalid)?;
++    if live.next().is_some() || start.idempotency_key.as_deref() != Some(id) {
++        return Err(invalid());
++    }
++    let mut found = false;
++    for line in &start.input_lines {
++        let input: Value = serde_json::from_str(line).map_err(|_| invalid())?;
++        if input["type"] == "user" {
++            if found || input["client_user_message_id"] != id {
++                return Err(invalid());
++            }
++            found = true;
++        }
++    }
++    if !found {
++        return Err(invalid());
++    }
++    if is_slackbot(caller, key) {
++        for field in ["slack_team_id", "slack_user_id", "user_id"] {
++            if message.metadata.get(field) != start.metadata.as_ref().and_then(|m| m.get(field)) {
++                return Err(ApiError::Forbidden(
++                    "the message and turn speakers differ".into(),
++                ));
++            }
++        }
++    }
++    Ok(())
++}
++
+ async fn append_messages(
+     State(state): State<AppState>,
+     Extension(caller): Extension<AuthenticatedCaller>,
+@@ -1248,6 +1302,12 @@ async fn append_messages(
+ ) -> Result<Json<AppendMessagesResponse>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
++    if let Some(start) = &request.start {
++        validate_chat_command(&thread_key, &caller, &request.messages, start)?;
++        state
++            .session_admission()
++            .check_input_lines(&start.input_lines)?;
++    }
+     let delegate = api_client
+         .as_deref()
+         .filter(|client| client.user().is_some() || thread_key.as_str().starts_with("slack:"));
+@@ -1311,13 +1371,59 @@ async fn append_messages(
+         } else {
+             None
+         };
+-    let outcome = state
++    let mut outcome = state
+         .runtime()?
+         .append_messages_with_steering(&thread_key, &request.messages, proof)
+         .await?;
++    // Both routes have the same SessionsWrite and speaker guard. Use the
++    // existing execution handler for grants, model selection and mirroring.
++    // Neither an unknown outcome nor a missing receipt permits another run.
++    let execution = if let Some(start) = request.start {
++        use centaur_session_runtime::{SteeringReason, SteeringStatus};
++        // Only an idle thread or an explicit separate-turn decision permits
++        // starting work. A failed identity or grant lookup is a refusal.
++        match outcome.steering.as_ref().map(|s| (s.status, s.reason)) {
++            Some(
++                (SteeringStatus::NoActiveExecution, None)
++                | (SteeringStatus::NotDelivered, Some(SteeringReason::PrivateTurn)),
++            ) => {
++                match execute_session(
++                    State(state),
++                    Extension(caller),
++                    api_client,
++                    channel,
++                    Path(thread_key.to_string()),
++                    headers,
++                    Json(start),
++                )
++                .await
++                {
++                    Ok(Json(receipt)) => Some(receipt),
++                    // The input is already visible. A refusal at start must not
++                    // tell the client it can discard the saved message.
++                    Err(ApiError::Forbidden(_)) => {
++                        outcome.steering = Some(centaur_session_runtime::SteeringOutcome {
++                            status: SteeringStatus::NotDelivered,
++                            execution_id: None,
++                            started_by_api_client: false,
++                            reason: None,
++                            steer_id: None,
++                        });
++                        None
++                    }
++                    Err(error) => return Err(error),
++                }
++            }
++            Some(_) => None,
++            None => return Err(ApiError::Internal("live command has no placement".into())),
++        }
++    } else {
++        None
++    };
+     Ok(Json(AppendMessagesResponse {
+         ok: true,
+         message_ids: outcome.message_ids,
++        execution,
+         steering: outcome.steering,
+     }))
+ }
+diff --git a/crates/centaur-api-server/src/types.rs b/crates/centaur-api-server/src/types.rs
+index 8f304e98e9044ce4e2e2ad1b5af51db169f54619..5ee8c8b0ec5ab925ce46310e8df151eaaa9f68fb 100644
+--- a/crates/centaur-api-server/src/types.rs
++++ b/crates/centaur-api-server/src/types.rs
+@@ -126,14 +126,21 @@ pub struct GithubThreadContext {
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub struct AppendMessagesRequest {
+     pub messages: Vec<SessionMessageInput>,
++    /// One live chat command. Core starts this turn only when the live
++    /// message could not join a running turn. Absent for history and imports.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub start: Option<ExecuteSessionRequest>,
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub struct AppendMessagesResponse {
+     pub ok: bool,
+     pub message_ids: Vec<String>,
+-    /// Whether the appended user messages steered an active execution.
+-    /// Omitted when the append inserted no new user message.
++    /// The new turn when Core started one for this input.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub execution: Option<ExecuteSessionResponse>,
++    /// The original placement, including a private-turn reason if the
++    /// command had to start independently. Absent for passive history.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub steering: Option<SteeringOutcome>,
+ }
+diff --git a/crates/centaur-session-cli/src/main.rs b/crates/centaur-session-cli/src/main.rs
+index 3e547b2f0bc5444b7833880e23d1647888996563..f30983dc4647776244899fcdcb3448807254a275 100644
+--- a/crates/centaur-session-cli/src/main.rs
++++ b/crates/centaur-session-cli/src/main.rs
+@@ -225,6 +225,7 @@ pub(crate) async fn append_user_message(
+         .append_messages(
+             thread_key,
+             AppendMessagesRequest {
++                start: None,
+                 messages: vec![SessionMessageInput {
+                     client_message_id: None,
+                     role: MessageRole::User,
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 2f59a3c4beb9831427f25723505b1734830ff540..f830ea65ec071153f0c893aec56eb2561f7a006a 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -8699,7 +8699,7 @@ fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Valu
+         .map(|m| &m.metadata)
+ }
+ 
+-fn live_input(message: &SessionMessageInput) -> bool {
++pub fn live_input(message: &SessionMessageInput) -> bool {
+     // A Slack delivery can backfill several older mentions. Only the live
+     // input is a command, regardless of which rows were already stored.
+     message.role == MessageRole::User
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 91b42af3fec1813aa399129f6d9dde36ac4e8206..29fe2af9fb0a1904dfca115e32f86df0a9ecee05 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -2842,6 +2842,7 @@ async function syncThreadMessageToSession(
+     executeContextMessages:
+       shouldStartExecution && shouldIncludeContext ? candidateMessages : undefined,
+     executeMessage: shouldStartExecution ? serializedMessage : undefined,
++    followUp: !shouldStartExecution && input.mode === 'execute' ? serializedMessage : undefined,
+     // Sticky harness changes only apply when a message starts an execution;
+     // restarting the thread out from under an active execution would kill it.
+     harnessType: shouldStartExecution ? explicitHarnessType : undefined,
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index ed0c5df476d753ea80d4dfa4cf3f04b000b4d30a..002992ab0a66f2db169b04cb24aee935d39f4813 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -870,16 +870,31 @@ export async function forwardToSessionApi(
+   if (created.harnessSwitched) {
+     await callbacks.onSessionRestarted?.()
+   }
+-  if (input.messages.length > 0) {
++  // For a live Nanocode input Core alone decides whether to start or steer.
++  // Slack's busy state chooses how to render the result, never where to send it.
++  const message = input.executeMessage ?? input.followUp
++  const command = input.metadataHarnessType === 'nanocode' ? message : undefined
++  let execution: SlackbotV2ExecuteSessionResponse | undefined
++  const executeStartedAtMs = nowMs()
++  if (command && callbacks.shouldExecute && !(await callbacks.shouldExecute())) return null
++  if (input.messages.length > 0 || command) {
+     const appendStartedAtMs = nowMs()
+-    const steering = await recordSessionApiOperation(
++    const messages = command && !input.messages.some(m => m.id === command.id)
++      ? [...input.messages, command] : input.messages
++    const result = await recordSessionApiOperation(
+       'append_messages',
+-      () => appendSessionMessages(options, input.threadId, input.messages, input.executeMessage?.id),
++      () => appendSessionMessages(options, input, messages, command),
+       sessionApiTimeoutMs(options),
+       'append session messages'
+     )
++    execution = result.execution
++    // A renderer already owns the thread. Queue only this new execution ID,
++    // exactly as for a follow-up that missed its original target.
++    const steering: SlackbotV2AppendSteering | undefined = execution && input.followUp
++      ? { status: 'delivered', reason: 'missed_turn', execution_id: execution.execution_id }
++      : execution ? undefined : result.steering
+     traceLog(options, 'slackbotv2_session_append_complete', input.trace, {
+-      message_count: input.messages.length,
++      message_count: messages.length,
+       phase_ms: elapsedMs(appendStartedAtMs),
+       steering_execution_id: steering?.execution_id,
+       steering_status: steering?.status
+@@ -890,29 +905,17 @@ export async function forwardToSessionApi(
+       message_count: 0
+     })
+   }
+-  if (!input.executeMessage) return null
+-  if (callbacks.shouldExecute && !(await callbacks.shouldExecute())) return null
+   const executeMessage = input.executeMessage
+-
+-  const executeStartedAtMs = nowMs()
+-  const execution = await recordSessionApiOperation('execute_session', () =>
+-    executeSession(
+-      options,
+-      input.threadId,
+-      executeMessage,
+-      input.model,
+-      input.executeContextMessages,
+-      input.contextPreamble,
+-      input.reasoning,
+-      input.provider,
+-      input.metadataModel,
+-      input.metadataHarnessType,
+-      input.proactiveContext,
+-      input.generativeUiNote
+-    ),
+-    sessionApiTimeoutMs(options),
+-    'execute session'
+-  )
++  if (!executeMessage) return null
++  if (!execution) {
++    if (command || (callbacks.shouldExecute && !(await callbacks.shouldExecute()))) return null
++    // Non-Nanocode harnesses still have the original execute API.
++    execution = await recordSessionApiOperation('execute_session', async () =>
++      executeSession(options, input.threadId, await executionRequest(options, input, executeMessage)),
++      sessionApiTimeoutMs(options),
++      'execute session'
++    )
++  }
+   traceLog(options, 'slackbotv2_session_execute_complete', input.trace, {
+     execution_id: execution.execution_id,
+     phase_ms: elapsedMs(executeStartedAtMs)
+@@ -2106,15 +2109,16 @@ function validGithubHandle(value: string): string | undefined {
+ 
+ async function appendSessionMessages(
+   options: SlackbotV2Options,
+-  threadId: string,
++  input: ForwardSessionInput,
+   messages: SlackbotV2ApiMessage[],
+-  executeId?: string
+-): Promise<SlackbotV2AppendSteering | undefined> {
++  command?: SlackbotV2ApiMessage
++): Promise<{ steering?: SlackbotV2AppendSteering; execution?: SlackbotV2ExecuteSessionResponse }> {
+   const fetchFn = options.fetch ?? fetch
++  const { threadId } = input
++  const executeId = (command ?? input.executeMessage)?.id
+   const body: SlackbotV2AppendMessagesRequest = {
+-    messages: await Promise.all(
+-      messages.map(message => toSessionMessage(options, message, executeId))
+-    )
++    messages: await Promise.all(messages.map(message => toSessionMessage(options, message, executeId))),
++    start: command && await executionRequest(options, input, command)
+   }
+   const response = await fetchWithTimeout(
+     fetchFn,
+@@ -2128,7 +2132,24 @@ async function appendSessionMessages(
+     'append session messages'
+   )
+   await ensureApiOk(response, 'append session messages')
+-  return appendSteering(await response.json().catch(() => undefined))
++  const receipt: unknown = await response.json().catch(() => undefined)
++  const steering = appendSteering(receipt)
++  if (!command) return { steering }
++  const execution = isJsonObject(receipt) ? receipt.execution : undefined
++  if (isJsonObject(execution) && execution.ok === true && stringValue(execution.execution_id) &&
++      execution.thread_key === sessionThreadKey(options, threadId) && typeof execution.status === 'string' &&
++      (!steering || steering.status === 'no_active_execution' || steering.status === 'not_delivered')) {
++    return { execution: execution as SlackbotV2ExecuteSessionResponse }
++  }
++  if (execution == null && (steering?.status === 'delivery_unknown' ||
++      (steering?.status === 'delivered' && steering.execution_id))) return { steering }
++  if (execution == null && steering?.status === 'not_delivered') {
++    throw new SessionApiError({
++      action: 'execute session', status: 403, retryable: false,
++      statusText: 'Forbidden', body: 'The message was saved but the task was refused.'
++    })
++  }
++  throw new TypeError('Invalid chat command receipt')
+ }
+ 
+ const APPEND_STEERING_STATUSES = new Set([
+@@ -2158,21 +2179,15 @@ function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
+   }
+ }
+ 
+-async function executeSession(
++async function executionRequest(
+   options: SlackbotV2Options,
+-  threadId: string,
+-  message: SlackbotV2ApiMessage,
+-  model?: string,
+-  contextMessages?: SlackbotV2ApiMessage[],
+-  contextPreamble?: string,
+-  reasoning?: string,
+-  provider?: string,
+-  metadataModel?: string,
+-  metadataHarnessType?: string,
+-  proactiveContext?: string,
+-  generativeUiNote?: string
+-): Promise<SlackbotV2ExecuteSessionResponse> {
+-  const fetchFn = options.fetch ?? fetch
++  input: ForwardSessionInput,
++  message: SlackbotV2ApiMessage
++): Promise<SlackbotV2ExecuteSessionRequest> {
++  const {
++    threadId, model, executeContextMessages: contextMessages, contextPreamble, reasoning, provider,
++    metadataModel, metadataHarnessType, proactiveContext, generativeUiNote
++  } = input
+   const requesterIdentity = await resolveRequesterIdentity(options, message)
+   const idleTimeoutMs = sessionIdleTimeoutMs(options)
+   const recordedModel = metadataModel ?? model
+@@ -2218,8 +2233,16 @@ async function executeSession(
+     idle_timeout_ms: idleTimeoutMs,
+     ...(options.maxDurationMs === undefined ? {} : { max_duration_ms: options.maxDurationMs })
+   }
++  return body
++}
++
++async function executeSession(
++  options: SlackbotV2Options,
++  threadId: string,
++  body: SlackbotV2ExecuteSessionRequest
++): Promise<SlackbotV2ExecuteSessionResponse> {
+   const response = await fetchWithTimeout(
+-    fetchFn,
++    options.fetch ?? fetch,
+     apiSessionUrl(options, threadId, 'execute'),
+     {
+       method: 'POST',
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index bea84203452f16ea85197245bf40ba58a5e1ec3a..0744ce5f7c82f3f5175cbc6884371821255fc52f 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -74,6 +74,7 @@ export type SlackbotV2SessionMessage = {
+ 
+ export type SlackbotV2AppendMessagesRequest = {
+   messages: SlackbotV2SessionMessage[]
++  start?: SlackbotV2ExecuteSessionRequest
+ }
+ 
+ /**
+@@ -494,6 +495,8 @@ export type ForwardSessionInput = {
+   generativeUiNote?: string
+   executionId?: string
+   executeMessage?: SlackbotV2ApiMessage
++  /** Live follow-up while Slack is rendering another execution. */
++  followUp?: SlackbotV2ApiMessage
+   /** Explicit harness selected by sticky thread flags or classifier. */
+   harnessType?: string
+   /** Fallback harness (channel default, else deployment default) when harnessType is unset. */
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index d4ace23a814158606fddf01fb156574fa13bb17b..141f93be5f4710cbf170ddfed066cead5c7bb779 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -6865,14 +6865,14 @@ describe('slackbotv2', () => {
+       'recovers a lost follow-up response after the parent was rendered (%s)', async outcome => {
+         const state = createMemoryState()
+         const parts: unknown[] = []
++        codexApi.nextAppendSteering = null
+         bot = createTestBot({
+           state, ...nanocode, handoffRetryDelaysMs: [800],
+           fetch: async (input, init) => {
+-            const response = await fetch(input, init)
+-            if (!String(input).endsWith('/messages')) return response
++            if (!String(input).endsWith('/messages')) return fetch(input, init)
+             const body = JSON.parse(String(init?.body)) as { messages: { parts: unknown }[] }
+             const follow = body.messages.find(item => JSON.stringify(item.parts).includes('Correction'))
+-            if (!follow) return response
++            if (!follow) return fetch(input, init)
+             parts.push(follow.parts)
+             if (parts.length === 1) return Response.json({ error: 'lost response' }, { status: 503 })
+             return Response.json({ ok: true, steering: {
+@@ -10158,19 +10158,26 @@ async function handleMockCodexRequest(
+   }
+ 
+   const request = await nodeRequestToWebRequest(req, url)
++  let append: { ok: true; message_ids: string[]; steering?: Record<string, unknown> }
++    | undefined
++  let body: SlackbotV2ExecuteSessionRequest
+   if (endpoint === 'messages') {
+-    const body = (await request.json()) as SlackbotV2AppendMessagesRequest
+-    input.appends.push({ threadKey, body })
++    const command = (await request.json()) as SlackbotV2AppendMessagesRequest
++    input.appends.push({ threadKey, body: command })
+     const steering = input.takeAppendSteering()
+-    await sendWebResponse(res, Response.json({
++    append = {
+       ok: true,
+-      message_ids: body.messages.map((_, index) => `msg-${index + 1}`),
++      message_ids: command.messages.map((_, index) => `msg-${index + 1}`),
+       ...(steering ? { steering } : {})
+-    }))
+-    return
++    }
++    if (!command.start || steering?.status === 'delivered' || steering?.status === 'delivery_unknown') {
++      await sendWebResponse(res, Response.json(append))
++      return
++    }
++    body = command.start
++  } else {
++    body = (await request.json()) as SlackbotV2ExecuteSessionRequest
+   }
+-
+-  const body = (await request.json()) as SlackbotV2ExecuteSessionRequest
+   input.executes.push({ threadKey, body })
+   if (input.failNextExecute) {
+     input.setFailNextExecute(false)
+@@ -10223,17 +10230,15 @@ async function handleMockCodexRequest(
+     return
+   }
+   const queuedExecute = input.executeResponses.shift()
+-  await sendWebResponse(
+-    res,
+-    Response.json({
+-      ok: true,
+-      execution_id: executionId,
+-      thread_key: threadKey,
+-      status: 'completed',
+-      created: !existingExecutionId,
+-      ...(queuedExecute ?? {})
+-    })
+-  )
++  const execution = {
++    ok: true,
++    execution_id: executionId,
++    thread_key: threadKey,
++    status: 'completed',
++    created: !existingExecutionId,
++    ...(queuedExecute ?? {})
++  }
++  await sendWebResponse(res, Response.json(append ? { ...append, execution } : execution))
+ }
+ 
+ function emitMockSessionEvent(input: {
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index 8bffd24d9c3008494aacd863ad0a9856674775a7..c63eb3c149a48c8469ab5894fba60c7c39bcc6bf 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -117,14 +117,15 @@ function fakeApi(
+     const url = String(input)
+     const body = init?.body ? JSON.parse(String(init.body)) : undefined
+     requests.push({ body, url })
+-    if (url.endsWith('/execute')) {
+-      return Response.json({
++    if (url.endsWith('/execute') || (url.endsWith('/messages') && body?.start)) {
++      const execution = {
+         ...(responses.executeCreated === undefined ? {} : { created: responses.executeCreated }),
+         execution_id: 'exec-1',
+         ok: true,
+         status: 'running',
+-        thread_key: 'slack:C1:1700000000.000100'
+-      })
++        thread_key: decodeURIComponent(new URL(url).pathname.split('/').at(-2)!)
++      }
++      return Response.json(body.start ? { ok: true, execution } : execution)
+     }
+     if (url.endsWith('/interrupt')) {
+       return Response.json({
+@@ -152,6 +153,26 @@ function options(fetchFn: SlackbotV2Options['fetch']): SlackbotV2Options {
+   }
+ }
+ 
++for (const busy of [false, true]) {
++  test(`Nanocode places a Slack command in one request (busy=${busy})`, async () => {
++    const { fetchFn, requests } = fakeApi({ createSession: [{ status: 200, body: { harness_type: 'nanocode' } }] })
++    const message = apiMessage('Check the total')
++    const receipts: unknown[] = []
++    await forwardToSessionApi(options(fetchFn), forwardInput(message,
++      busy ? { executeMessage: undefined, followUp: message } : {}), {
++      async onMessagesAppended({ steering }) { receipts.push(steering) }
++    })
++    const writes = requests.filter(r => /\/(messages|execute)$/.test(r.url))
++    expect(writes).toHaveLength(1)
++    expect(writes[0]!.url).toEndWith('/messages')
++    expect(writes[0]!.body).toMatchObject({
++      messages: [{ client_message_id: message.id }], start: { idempotency_key: message.id }
++    })
++    expect(executeLine(requests).client_user_message_id).toBe(message.id)
++    expect(receipts).toEqual([busy ? { status: 'delivered', reason: 'missed_turn', execution_id: 'exec-1' } : undefined])
++  })
++}
++
+ test('an unreadable or unknown append receipt cannot start a second turn', async () => {
+   for (const body of ['{', 'null', '{"steering":false}', '{"steering":{"status":"unknown"}}']) {
+     const { fetchFn, requests } = fakeApi()
+@@ -362,7 +383,8 @@ test('a Slack command has the same parts on a busy thread and an idle retry', as
+ 
+ function executeBody(requests: RecordedRequest[]): Record<string, unknown> {
+   const execute = requests.find(request => request.url.endsWith('/execute'))
+-  return (execute?.body ?? {}) as Record<string, unknown>
++  const command = requests.find(request => request.url.endsWith('/messages'))?.body as { start?: JsonObject } | undefined
++  return (execute?.body ?? command?.start ?? {}) as Record<string, unknown>
+ }
+ 
+ function executeLine(requests: RecordedRequest[]): JsonObject {

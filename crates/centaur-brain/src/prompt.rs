@@ -10,7 +10,7 @@
 
 use crate::reply_files::Delivery;
 
-/// The brain's built-in prompt, with a `{workspace}` line [`base`] fills in.
+/// The brain's built-in prompt, with a `{workspace}` line [`capability_prompt`] fills in.
 const BASE: &str = include_str!("prompts/base.md");
 
 const NO_WORKSPACE: &str = "You run as a hosted agent, not in a sandbox. You have no shell, filesystem, workspace, repository checkout, or package manager, and you cannot run commands or read or write local files. Guidance about editing files, running terminal commands, applying patches, or working in a repository does not apply here.";

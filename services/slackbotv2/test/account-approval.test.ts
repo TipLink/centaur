@@ -4,7 +4,7 @@ import { createMemoryState } from '@chat-adapter/state-memory'
 import type { Thread } from 'chat'
 import { createSlackbotV2 } from '../src/index'
 import { renderAccountApprovals } from '../src/account-approval'
-import type { JsonObject, SlackbotV2Options } from '../src/types'
+import type { JsonObject, JsonValue, SlackbotV2Options } from '../src/types'
 
 const ID = '11111111-1111-4111-8111-111111111111'
 const THREAD = 'slack:C1:1700000000.000001'
@@ -16,7 +16,7 @@ const email = (body = BODY) => ({ service: 'Gmail', action: 'Send email', detail
   { label: 'To', value: 'customer@example.test' }, { label: 'Body', value: body }
 ] })
 
-function harness(request: JsonObject = email()) {
+function harness(request: JsonObject, requiredDecision: JsonValue | undefined) {
   const state = createMemoryState()
   const row = { approval_id: ID, owner_principal: 'prn_ada', status: 'pending' }
   const slack: { method: string; body: JsonObject }[] = []
@@ -46,7 +46,9 @@ function harness(request: JsonObject = email()) {
           row.status = decision.choice === 'decline' ? 'declined' : 'allowed'
         }
         const own = viewer === row.owner_principal && row.status === 'pending'
-        return Response.json({ viewer, approvals: [{ ...row, ...(own && { request, payload_hash: 'hash' }) }] })
+        return Response.json({ viewer, approvals: [{ ...row, ...(own && {
+          request, payload_hash: 'hash', required_decision: requiredDecision
+        }) }] })
       }
       const method = url.pathname.split('/').at(-1)!
       const form = Object.fromEntries([...(init?.body ? new URLSearchParams(String(init.body)) : url.searchParams)]
@@ -100,7 +102,7 @@ afterEach(() => { globalThis.fetch = fetched })
 
 describe('account approvals in Slack', () => {
   test('the thread learns only that a decision is waiting, once', async () => {
-    const h = harness()
+    const h = harness(email(), 'send')
     expect(await h.render()).toBe('waiting')
     expect(await h.render()).toBe('waiting')
     expect(h.of('chat.postMessage')).toHaveLength(1)
@@ -113,7 +115,7 @@ describe('account approvals in Slack', () => {
 
   test('the owner reads the whole email and sends exactly that request', async () => {
     const long = '😀'.repeat(4000)
-    const h = harness(email(long))
+    const h = harness(email(long), 'send')
     await h.render()
     await h.click('review')
     const view = h.shown()
@@ -134,7 +136,7 @@ describe('account approvals in Slack', () => {
   })
 
   test('nobody else can read, send or decline it', async () => {
-    const h = harness()
+    const h = harness(email(), 'send')
     await h.render()
     for (const user of ['U2', 'U3']) {
       await h.click('review', user)
@@ -152,21 +154,72 @@ describe('account approvals in Slack', () => {
   })
 
   test('the owner can decline from the thread', async () => {
-    const h = harness()
+    const h = harness(email(), 'send')
     await h.render()
     await h.click('decline')
     expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'decline' } })
     expect(h.of('chat.update')[0]!.text).toBe('Declined.')
   })
 
-  test('the button says what it does, and only an email sends the send decision', async () => {
+  test('a renamed action still asks for and submits Send when Core requires it', async () => {
+    for (const service of ['Gmail', 'Messages']) {
+      const h = harness({ ...email(), service, action: 'Enviar mensaje' }, 'send')
+      await h.click('review')
+      const view = h.shown()
+      expect(view).toMatchObject({ title: { text: 'Confirm send?' }, submit: { text: 'Send' } })
+      const blocks = JSON.stringify(view.blocks)
+      expect(blocks).toContain('Enviar mensaje')
+      expect(blocks).toContain(BODY)
+      expect(blocks).toContain(`from your ${service} account`)
+      expect(blocks.includes('Gmail')).toBe(service === 'Gmail')
+      await h.submit(view)
+      expect(h.posted.at(-1)).toMatchObject({ decision: { id: ID, choice: 'send', payload_hash: 'hash' } })
+    }
+  })
+
+  test('an explicit Allow overrides every send cue from the old Gmail label', async () => {
+    const h = harness(email(), 'allow')
+    await h.click('review')
+    const view = h.shown()
+    expect(view).toMatchObject({ title: { text: 'Use your Gmail?' }, submit: { text: 'Allow' } })
+    const blocks = JSON.stringify(view.blocks)
+    expect(blocks).toContain(BODY)
+    expect(blocks).not.toContain('Send email')
+    expect(blocks).not.toContain('This sends')
+    await h.submit(view)
+    expect(h.posted.at(-1)).toMatchObject({ decision: { id: ID, choice: 'allow', payload_hash: 'hash' } })
+  })
+
+  test('an unsupported decision never falls back to the old Gmail label', async () => {
+    for (const value of [undefined, 'approve', '', null, false, ['send']]) {
+      const h = harness(email(), value)
+      await h.click('review')
+      expect(h.shown().submit).toBeUndefined()
+      expect(h.shown().private_metadata).toBeUndefined()
+      expect(JSON.stringify(h.shown())).toContain('Nothing was approved')
+      expect(h.posted.every(body => !body.decision)).toBe(true)
+      expect(h.row.status).toBe('pending')
+    }
+  })
+
+  test('submission rejects malformed choices instead of coercing them to Send', async () => {
+    const h = harness(email(), 'send')
+    await h.click('review')
+    const view = h.shown()
+    const metadata = JSON.parse(String(view.private_metadata))
+    const response = await h.submit({ ...view, private_metadata: JSON.stringify({ ...metadata, choice: ['send'] }) })
+    expect(response.status).toBe(400)
+    expect(h.posted.every(body => !body.decision)).toBe(true)
+  })
+
+  test('an explicit Allow keeps known draft labels and does not turn a matching title into a send', async () => {
     for (const [service, action, title, button] of [
       ['Gmail', 'Create unsent draft', 'Save this draft?', 'Save draft'],
       ['Gmail', 'Replace unsent draft', 'Replace this draft?', 'Replace draft'],
       ['Gmail', 'Read draft', 'Read this draft?', 'Read draft'],
       ['Notion', 'Send email', 'Use your Notion?', 'Allow']
     ] as const) {
-      const h = harness({ service, action, details: [{ label: 'To', value: 'a@example.test' }] })
+      const h = harness({ service, action, details: [{ label: 'To', value: 'a@example.test' }] }, 'allow')
       await h.click('review')
       expect(h.shown()).toMatchObject({ title: { text: title }, submit: { text: button } })
       expect(JSON.stringify(h.shown().blocks).includes(action)).toBe(service === 'Notion')
@@ -177,7 +230,7 @@ describe('account approvals in Slack', () => {
 
   test('a subject too long for a heading keeps its label and is never cut', async () => {
     const subject = 's'.repeat(151)
-    const h = harness({ service: 'Gmail', action: 'Send email', details: [{ label: 'Subject', value: subject }, { label: 'Body', value: BODY }] })
+    const h = harness({ service: 'Gmail', action: 'Send email', details: [{ label: 'Subject', value: subject }, { label: 'Body', value: BODY }] }, 'send')
     await h.click('review')
     expect((h.shown().blocks as JsonObject[])[0]).toMatchObject({ type: 'section', fields: [{ text: '*Subject*' }, { text: subject }] })
   })
@@ -188,7 +241,7 @@ describe('account approvals in Slack', () => {
       { label: 'Account', value: 'ada@example.test' }, { label: 'To', value: '<!channel> *x*' }, { label: 'Cc', value: '' },
       { label: 'Bcc', value: recipients }, { label: 'New <label>', value: '1' }, { label: 'Subject', value: 'Hello' },
       { label: 'Body', value: BODY }
-    ] })
+    ] }, 'send')
     await h.click('review')
     const plain = (text: string) => ({ type: 'plain_text', text, emoji: false })
     const bold = (text: string) => ({ type: 'mrkdwn', text: `*${text}*` })
@@ -204,7 +257,7 @@ describe('account approvals in Slack', () => {
   })
 
   test('reading a draft says the thread can see the answer', async () => {
-    const h = harness({ service: 'Gmail', action: 'Read draft', details: [{ label: 'Draft ID', value: 'draft-1' }] })
+    const h = harness({ service: 'Gmail', action: 'Read draft', details: [{ label: 'Draft ID', value: 'draft-1' }] }, 'allow')
     await h.click('review')
     expect((h.shown().blocks as JsonObject[]).at(-1)).toMatchObject({
       type: 'context', elements: [{ text: 'Everyone in this thread can see the answer.' }]
@@ -212,14 +265,14 @@ describe('account approvals in Slack', () => {
   })
 
   test('text too long to show in full cannot be approved', async () => {
-    const h = harness(email('a'.repeat(200_000)))
+    const h = harness(email('a'.repeat(200_000)), 'send')
     await h.click('review')
     expect(h.shown().submit).toBeUndefined()
     expect(JSON.stringify(h.shown())).toContain('too long')
   })
 
   test('a stale or unconfirmed decision never reads as sent', async () => {
-    const h = harness()
+    const h = harness(email(), 'send')
     await h.click('review')
     const view = h.shown()
     for (const [status, words] of [[409, 'no longer waiting'], [503, 'Could not confirm']] as const) {
@@ -235,7 +288,7 @@ describe('account approvals in Slack', () => {
   })
 
   test('a click by someone Slack cannot identify reaches nobody\'s account', async () => {
-    const h = harness()
+    const h = harness(email(), 'send')
     h.loseTeam()
     await h.click('review')
     expect(JSON.stringify(h.shown())).toContain('Could not load')
@@ -245,7 +298,7 @@ describe('account approvals in Slack', () => {
   })
 
   test('a slow decision answers Slack in time and then shows the result', async () => {
-    const h = harness()
+    const h = harness(email(), 'send')
     await h.click('review')
     h.hold(new Promise(resolve => setTimeout(resolve, 2300)))
     expect(await (await h.submit(h.shown())).text()).toContain('Saving your decision')

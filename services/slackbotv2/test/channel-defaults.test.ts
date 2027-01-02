@@ -52,7 +52,7 @@ describe('parseChannelDefaults', () => {
   })
 
   test('expands a model alias but leaves the harness to the explicit field', () => {
-    // Like `--model opus` (not `--opus`): fields are independent, so a model
+    // As with `--opus` and `--model opus`, fields are independent, so a model
     // with no `harness` inherits the thread/deployment harness rather than one
     // guessed from the model name.
     expect(

@@ -48,6 +48,8 @@ pub type BrainEventStream = BoxStream<'static, Result<SessionEvent, BrainError>>
 
 #[derive(Debug, Error)]
 pub enum BrainError {
+    #[error("This thread uses an older session format. Start a new thread.")]
+    Retired,
     #[error("brain request failed: {0}")]
     Transport(#[from] reqwest::Error),
     #[error("{context}: brain returned {status}: {body}")]
@@ -66,18 +68,18 @@ pub enum BrainError {
 
 impl BrainError {
     pub(super) fn no_running_turn(&self) -> bool {
-        self.conflicts_with(&["no running turn to steer"])
+        self.conflicts_with("no_active_execution")
     }
 
-    /// The turn belongs to someone whose access the sender does not have.
+    pub(super) fn target_ended(&self) -> bool {
+        self.conflicts_with("target_ended")
+    }
+
     pub(super) fn private_turn(&self) -> bool {
-        self.conflicts_with(&[
-            "account turns require a separate input",
-            "steer requester differs from running turn",
-        ])
+        self.conflicts_with("private_turn")
     }
 
-    fn conflicts_with(&self, reasons: &[&str]) -> bool {
+    fn conflicts_with(&self, code: &str) -> bool {
         let Self::Status {
             status: reqwest::StatusCode::CONFLICT,
             body,
@@ -86,8 +88,7 @@ impl BrainError {
         else {
             return false;
         };
-        serde_json::from_str::<Value>(body)
-            .is_ok_and(|body| body["error"].as_str().is_some_and(|e| reasons.contains(&e)))
+        serde_json::from_str::<Value>(body).is_ok_and(|body| body["code"] == code)
     }
 
     /// Whether the brain definitively rejected the request (or signing failed
@@ -95,7 +96,7 @@ impl BrainError {
     /// landed, so callers treat only client/pre-flight errors as "the brain
     /// never saw it".
     pub fn is_rejected(&self) -> bool {
-        matches!(self, Self::Auth(_))
+        matches!(self, Self::Auth(_) | Self::Retired)
             || matches!(self, Self::Status { status, .. } if status.is_client_error())
     }
 }
@@ -135,7 +136,7 @@ pub(crate) fn caller_idempotency_key(
     idempotency_key.map(|key| format!("api_client:{scope}\n{key}"))
 }
 
-/// A fresh request id, for turns with no idempotency key and for steers.
+/// A fresh request id for inputs without an idempotency key.
 pub fn new_request_id() -> String {
     format!("exe_{}", uuid::Uuid::new_v4().simple())
 }
@@ -355,8 +356,7 @@ impl BrainClient {
         Ok(Value::Array(rows))
     }
 
-    /// The Slack reads `viewer` can still open privately or share, never
-    /// anyone else's.
+    /// Private continuations visible to this account owner.
     pub(super) async fn account_choices(
         &self,
         key: &ThreadKey,
@@ -371,14 +371,13 @@ impl BrainClient {
         Ok(choices)
     }
 
-    /// Attest that `owner`'s turn in this thread may read Slack history through
-    /// one account, and through one channel if named.
+    /// Attest that `owner`'s turn in this personal app chat may read Slack
+    /// history through one account.
     pub(super) fn sign_read_pass(
         &self,
         key: &ThreadKey,
         owner: &str,
         binding: &str,
-        channel: Option<&str>,
         until: i64,
     ) -> Result<String, BrainError> {
         self.signer
@@ -387,7 +386,6 @@ impl BrainClient {
                 owner,
                 &uuid::Uuid::new_v4().to_string(),
                 binding,
-                channel,
                 until,
                 OffsetDateTime::now_utc().unix_timestamp(),
             )
@@ -459,9 +457,22 @@ impl BrainClient {
 
     /// The thread's unfinished turns, from the brain's durable log.
     pub async fn thread_status(&self, thread_key: &ThreadKey) -> Result<ThreadStatus, BrainError> {
+        self.status_for_input(thread_key, None).await
+    }
+
+    pub(crate) async fn status_for_input(
+        &self,
+        thread_key: &ThreadKey,
+        input: Option<&str>,
+    ) -> Result<ThreadStatus, BrainError> {
+        let mut url = self.thread_root_url(thread_key);
+        if let Some(id) = input {
+            url.push_str("?input=");
+            url.push_str(&urlencoding::encode(id));
+        }
         let response = self
             .control
-            .get(self.thread_root_url(thread_key))
+            .get(url)
             .header(
                 reqwest::header::AUTHORIZATION,
                 self.auth_header(thread_key)?,
@@ -472,10 +483,12 @@ impl BrainClient {
         Ok(response.json().await?)
     }
 
-    /// Cancel the thread's running turn, if any.
+    /// Cancel the thread's running turn, if any. With `execution_id`, only if
+    /// it is that turn.
     pub async fn interrupt(
         &self,
         thread_key: &ThreadKey,
+        execution_id: Option<&str>,
         reason: &str,
         api_client_id: Option<&str>,
         requester: Option<&str>,
@@ -488,6 +501,7 @@ impl BrainClient {
                 self.auth_header(thread_key)?,
             )
             .json(&InterruptTurn {
+                execution_id,
                 reason,
                 api_client_id,
                 requester,
@@ -731,6 +745,8 @@ pub struct PromptSkill {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct InterruptTurn<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
+    execution_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     api_client_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requester: Option<&'a str>,
@@ -754,11 +770,16 @@ pub struct TurnSubmitted {
 /// A thread's unfinished turns: one running turn, if any, and its queue.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ThreadStatus {
+    #[serde(default, skip_serializing)]
+    pub receipt: Option<centaur_session_core::InputReceipt>,
     #[serde(default)]
     pub running: Option<String>,
     /// The live human on this execution. Never forward it in a session read.
     #[serde(default, skip_serializing)]
     pub speaker: Option<String>,
+    /// Original Slack ingress, for Console to compare to the current speaker.
+    #[serde(default, skip_serializing)]
+    pub slack_caller: Option<centaur_session_core::TurnCaller>,
     #[serde(default)]
     pub queued: Vec<String>,
     /// Whether an API client, not Slack ingress, submitted the running turn.
@@ -783,6 +804,9 @@ fn parse_events(
     let filter = execution_id;
     let frames = bytes
         .eventsource()
+        // Replay completion is a per-connection control frame, not part of
+        // the durable event sequence consumed by workflows.
+        .filter(|frame| ready(!matches!(frame, Ok(f) if f.event == "session.replay_complete")))
         .map(|frame| frame.map_err(|error| BrainError::Stream(error.to_string())));
     let events = frames.map(move |frame| {
         let frame = frame?;
@@ -876,10 +900,15 @@ async fn ensure_success(
     if body.chars().count() > MAX_ERROR_BODY_CHARS {
         body = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
     }
-    Err(BrainError::Status {
+    let error = BrainError::Status {
         context,
         status,
         body,
+    };
+    Err(if error.conflicts_with("session_retired") {
+        BrainError::Retired
+    } else {
+        error
     })
 }
 
@@ -1014,12 +1043,24 @@ mod tests {
         assert_eq!(
             status,
             ThreadStatus {
+                receipt: None,
                 running: Some("exe_running".to_owned()),
                 speaker: None,
+                slack_caller: None,
                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
                 started_by_api_client: true,
             }
         );
+
+        brain.set_thread_status(json!({
+            "running":"exe_room", "speaker":"prn_ada",
+            "slack_caller":{"Slack":{"team":"T1","user":"U1"}}
+        }));
+        let room = client.thread_status(&thread_key()).await.unwrap();
+        assert!(room.slack_caller.is_some());
+        let public = serde_json::to_value(room).unwrap();
+        assert!(public.get("speaker").is_none());
+        assert!(public.get("slack_caller").is_none());
 
         // An idle thread has no running turn and no queue.
         brain.set_thread_status(json!({"running": null, "queued": []}));
@@ -1027,7 +1068,7 @@ mod tests {
         assert_eq!(idle, ThreadStatus::default());
 
         let requests = brain.recorded_status_requests();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3); // API client, Slack and idle
         assert_eq!(requests[0].thread_key, thread_key().as_str());
     }
 
@@ -1135,25 +1176,34 @@ mod tests {
         brain.reject_turns(409, "request id already used");
         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
-        let error = client
-            .submit_turn(
-                &thread_key(),
-                "exe_abc",
-                json!({"type": "user"}),
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
+        let submit = async || {
+            client
+                .submit_turn(
+                    &thread_key(),
+                    "exe_abc",
+                    json!({"type": "user"}),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err()
+        };
+        let error = submit().await;
         assert!(error.is_rejected(), "{error}");
         assert!(error.to_string().contains("request id already used"));
+
+        brain.reject_turns(
+            409,
+            r#"{"code":"session_retired","error":"wording can change"}"#,
+        );
+        assert!(matches!(submit().await, BrainError::Retired));
     }
 
     #[tokio::test]
@@ -1166,7 +1216,7 @@ mod tests {
         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
         let interrupted = client
-            .interrupt(&thread_key(), "stop", None, None)
+            .interrupt(&thread_key(), Some("exe_running"), "stop", None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1180,6 +1230,7 @@ mod tests {
         let interrupts = brain.recorded_interrupts();
         assert_eq!(interrupts.len(), 1);
         assert_eq!(interrupts[0].thread_key, thread_key().as_str());
+        assert_eq!(interrupts[0].body["execution_id"], "exe_running");
         assert_eq!(interrupts[0].body["reason"], "stop");
     }
 
@@ -1190,6 +1241,7 @@ mod tests {
         let base: i64 = 1_048_704;
         let brain = FakeBrain::start().await;
         brain.set_event_frames(vec![
+            "event: session.replay_complete\ndata: {}\n\n".to_owned(),
             frame(
                 base - 64,
                 "session.user_message",
@@ -1344,5 +1396,63 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sign_read_pass_requires_personal_app_chat_and_rejects_legacy_passes() {
+        let signer = test_signer();
+        let verifier = signer.verifier_for(centaur_codemode_protocol::token::AUDIENCE);
+        let client = BrainClient::new("http://brain.example:8790/", signer.clone()).unwrap();
+        let binding = "a".repeat(64);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        let personal = ThreadKey::parse("api:acl_a:p:chat").unwrap();
+        let token = client
+            .sign_read_pass(&personal, "prn_ada", &binding, now + 600)
+            .unwrap();
+        let pass = verifier.verify_read_pass(&token).unwrap();
+        assert_eq!(pass.thread_key, "api:acl_a:p:chat");
+        assert_eq!(pass.owner, "prn_ada");
+
+        for disallowed in [
+            "api:acl_a:s:chat",
+            "api:acl_a:case:chat:inq_1",
+            "slack:D123:1.2",
+            "slack:C123:1.2",
+            "wf:acl_a:p:chat",
+        ] {
+            let key = ThreadKey::parse(disallowed).unwrap();
+            assert!(
+                matches!(
+                    client.sign_read_pass(&key, "prn_ada", &binding, now + 600),
+                    Err(BrainError::Auth(_))
+                ),
+                "{disallowed}"
+            );
+        }
+
+        // Pre-cutover shared-chat and single-channel passes fail verification.
+        for (thread, channel) in [
+            ("api:acl_a:s:chat", Some("partner-x")),
+            ("api:acl_a:s:chat", None),
+            ("api:acl_a:p:chat", Some("partner-x")),
+            ("slack:D123:1.2", None),
+        ] {
+            let historic = signer
+                .sign_legacy_read_pass(
+                    thread,
+                    "prn_ada",
+                    "historic",
+                    &binding,
+                    channel,
+                    now + 600,
+                    now,
+                )
+                .unwrap();
+            assert!(
+                verifier.verify_read_pass(&historic).is_err(),
+                "{thread} {channel:?}"
+            );
+        }
     }
 }

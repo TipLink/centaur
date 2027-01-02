@@ -25,7 +25,9 @@ HELPERS = (
 
 
 class EntrypointTest(unittest.TestCase):
-    def _boot(self, extra_env: dict[str, str]) -> tuple[set[str], Path]:
+    def _boot(
+        self, extra_env: dict[str, str], *, persistent: bool = False, agent_files: bool = True
+    ) -> tuple[set[str], Path]:
         """Run the real entrypoint with stub helpers; return their calls and the home."""
         tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
@@ -35,10 +37,15 @@ class EntrypointTest(unittest.TestCase):
         bin_dir = root / "bin"
         codex_config = home / "harness" / "codex" / "config.toml"
         claude_settings = home / "harness" / "claude" / "settings.json"
-        for directory in (tools, bin_dir, codex_config.parent, claude_settings.parent):
-            directory.mkdir(parents=True)
-        codex_config.write_text('model = "test"\n')
-        claude_settings.write_text("{}\n")
+        for directory in (tools, bin_dir, home):
+            directory.mkdir()
+        if persistent:
+            (home / "state").mkdir()
+        if agent_files:
+            for config in (codex_config, claude_settings):
+                config.parent.mkdir(parents=True)
+            codex_config.write_text('model = "test"\n')
+            claude_settings.write_text("{}\n")
         calls = root / "calls"
         for name in HELPERS:
             stub = bin_dir / name
@@ -64,9 +71,9 @@ class EntrypointTest(unittest.TestCase):
             },
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), str(home / "workspace"))
+        workspace = (home / "state" if persistent else home) / "workspace"
+        self.assertEqual(result.stdout.strip(), str(workspace))
         self.assertTrue((home / ".ready").is_file())
-        self.assertTrue((home / ".claude" / "settings.json").is_file())
         adc = home / ".config" / "gcloud" / "application_default_credentials.json"
         self.assertTrue(adc.is_file())
 
@@ -82,12 +89,43 @@ class EntrypointTest(unittest.TestCase):
             with self.subTest(env=env):
                 seen, home = self._boot(env)
                 self.assertEqual(seen, AGENT_ONLY | SHARED)
+                self.assertTrue((home / ".claude" / "settings.json").is_file())
                 self.assertTrue((home / ".codex" / "config.toml").is_file())
+                self.assertTrue((home / ".config/amp/settings.json").is_file())
+                self.assertTrue((home / ".pi/agent/models.json").is_file())
 
     def test_workflow_host_skips_agent_only_setup(self) -> None:
-        seen, home = self._boot({"CENTAUR_WORKLOAD": "workflow-host"})
+        seen, home = self._boot({
+            "CENTAUR_WORKLOAD": "workflow-host",
+            "CLAUDE_CODE_AUTH_MODE": "access_token",
+            "CLAUDE_SETTINGS_OVERLAY": '{"env":{"TEST":"synthetic"}}',
+        })
         self.assertEqual(seen, SHARED)
         self.assertFalse((home / ".codex" / "config.toml").exists())
+        for path in (".claude", ".codex", ".hermes", ".config/amp", ".pi", ".omp"):
+            self.assertFalse((home / path).exists(), path)
+
+    def test_workflow_host_starts_without_baked_agent_files(self) -> None:
+        seen, home = self._boot({"CENTAUR_WORKLOAD": "workflow-host"}, agent_files=False)
+        self.assertEqual(seen, SHARED)
+        self.assertFalse((home / "harness").exists())
+        self.assertFalse((home / "AGENTS.md").exists())
+
+    def test_persistent_workflow_host_keeps_shared_state_without_agent_profiles(self) -> None:
+        for workload in ("agent", "workflow-host"):
+            with self.subTest(workload=workload):
+                _, home = self._boot({"CENTAUR_WORKLOAD": workload}, persistent=True)
+                for name in ("uploads", "branches"):
+                    self.assertEqual((home / name).readlink(), home / "state" / name.lstrip("."))
+                for name in ("claude", "codex", "pi", "omp"):
+                    profile = home / f".{name}"
+                    target = home / "state" / name
+                    if workload == "agent":
+                        self.assertEqual(profile.readlink(), target)
+                        self.assertTrue(target.is_dir())
+                    else:
+                        self.assertFalse(profile.is_symlink())
+                        self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

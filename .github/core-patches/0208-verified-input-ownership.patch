@@ -1,0 +1,282 @@
+diff --git a/crates/centaur-api-server/src/session_reads/mod.rs b/crates/centaur-api-server/src/session_reads/mod.rs
+index 17e53a64bb89f79a747038d288d624ba18ed9c55..441603219a2a48b3d9745d523b58884bb798fdc6 100644
+--- a/crates/centaur-api-server/src/session_reads/mod.rs
++++ b/crates/centaur-api-server/src/session_reads/mod.rs
+@@ -5,7 +5,7 @@ use axum::{
+ };
+ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+ use centaur_console_db::{SessionReader, oid, session_reader, validation::rules::matches};
+-use centaur_session_core::public_user_message_metadata;
++use centaur_session_core::{AppChat, ThreadKey, public_user_message_metadata};
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+ use sqlx::{PgConnection, Row, postgres::PgRow};
+@@ -114,6 +114,7 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
+         "active_execution_id": row.try_get::<Option<String>, _>("active_execution_id")?,
+         "latest_turn": fields("latest_turn")?,
+         "active_turn_owner": author(&active),
++        "active_client_message_id": row.try_get::<Option<String>, _>("active_client_message_id")?,
+         "active_turn_is_workflow": active["source"] == centaur_workflows::WORKFLOW_SOURCE,
+         "last_event_id": row.try_get::<i64, _>("last_event_id")?,
+         "last_activity_at": timestamp(&row,"last_activity_at")?,
+@@ -390,6 +391,7 @@ pub(crate) async fn transcript(
+     .await?
+     .pop()
+     .ok_or_else(|| ApiError::NotFound("session not found".into()))?;
++    let personal = ThreadKey::parse(&key)?.app_chat() == Some(AppChat::Personal);
+     let mut rows = sqlx::query(with_brain!(
+         has_brain(&mut tx).await?,
+         "page AS (SELECT thread_key,harness_type,updated_at FROM sessions WHERE thread_key=$1),",
+@@ -422,6 +424,15 @@ pub(crate) async fn transcript(
+             "slack_ts": slack_ts,
+             "execution_id": row.try_get::<Option<String>, _>("execution_id")?,
+         });
++        // The private owner can reconcile a lost save receipt. Do not
++        // expose caller-supplied keys on shared or foreign transcripts.
++        if personal
++            && role == "user"
++            && metadata["api_client_id"] == client.client_id
++            && let Some(id) = row.try_get::<Option<String>, _>("client_message_id")?
++        {
++            message["client_message_id"] = json!(id);
++        }
+         if let Some(files) = row.try_get::<Option<Value>, _>("files")?
+             && files.as_array().is_some_and(|a| !a.is_empty())
+         {
+diff --git a/crates/centaur-api-server/src/session_reads/page.sql b/crates/centaur-api-server/src/session_reads/page.sql
+index 2a71bd13f06c9dd36860158716988e108291dcf7..6acb450fc16eafcce129d1bbbe885e422a7c87b3 100644
+--- a/crates/centaur-api-server/src/session_reads/page.sql
++++ b/crates/centaur-api-server/src/session_reads/page.sql
+@@ -2,6 +2,17 @@ SELECT p.last_event_id,p.thread_key,p.title,p.created_at,p.channel,p.owner,p.las
+        p.is_owner,p.is_participant,p.is_mentioned,
+        CASE WHEN active THEN execution_id END active_execution_id,
+        CASE WHEN active THEN turn_owner END active_turn_owner,
++       -- Return the original input only to the app that submitted it. A
++       -- promoted steer carries the stored row ID rather than the client ID.
++       CASE WHEN active AND p.harness_type='nanocode' THEN (
++           SELECT m.client_message_id
++           FROM brain b JOIN session_messages m ON m.thread_key=b.thread_key
++           WHERE b.thread_key=p.thread_key AND b.request_id=p.execution_id
++             AND b.metadata#>>'{caller,ApiClient}'=split_part($2,':',2)
++             AND m.metadata->>'api_client_id'=split_part($2,':',2) AND m.role='user'
++             AND CASE WHEN b.metadata ? 'steer_target' THEN m.message_id ELSE m.client_message_id END
++                 = b.metadata#>>'{public_input,payload,client_user_message_id}'
++       ) END active_client_message_id,
+        CASE WHEN active AND p.harness_type<>'nanocode' AND EXISTS (
+              SELECT FROM session_user_input_requests r WHERE r.thread_key=p.thread_key
+                AND r.execution_id=p.execution_id AND r.status='pending') THEN 'waiting_input'
+diff --git a/crates/centaur-api-server/src/session_reads/public_messages.sql b/crates/centaur-api-server/src/session_reads/public_messages.sql
+index b72ac7246917879191978237f0cbf98093d2b727..7c09a0f986377787e9b487ca10e226180dd5aeb3 100644
+--- a/crates/centaur-api-server/src/session_reads/public_messages.sql
++++ b/crates/centaur-api-server/src/session_reads/public_messages.sql
+@@ -23,8 +23,16 @@ public_messages AS MATERIALIZED (
+       -- Slackbot already appended the user message. Direct API turns can
+       -- share the same chat surface prefix without a stored message.
+       AND payload->>'source' IS DISTINCT FROM 'slackbotv2'
+-      AND NOT starts_with(payload->>'text','# Requester Context')
+-      AND NOT starts_with(payload->>'text','Slack requester identity')
++      AND (
++          (NOT starts_with(payload->>'text','# Requester Context')
++           AND NOT starts_with(payload->>'text','Slack requester identity'))
++          -- A verified private continuation contains the owner's own question,
++          -- even if the words happen to start like a Slack context header.
++          OR (starts_with(b.thread_key,'api:'||(b.metadata#>>'{caller,ApiClient}')||':p:')
++              AND starts_with(payload->>'client_user_message_id','choice_')
++              AND b.metadata#>>'{account_approver,input}'=payload->>'client_user_message_id'
++              AND b.metadata#>>'{account_approver,principal}'=b.metadata->>'speaker')
++      )
+ ), missing AS (
+     SELECT a.*,row_number() OVER (PARTITION BY thread_key,body ORDER BY first_seq) AS occurrence
+     FROM prompts a WHERE NOT EXISTS (
+@@ -50,7 +58,7 @@ public_messages AS MATERIALIZED (
+         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
+           AND s.execution_id=a.execution_id AND s.body=a.body AND s.body<>'')
+ )
+-    SELECT s.thread_key,s.id,s.role,s.metadata,s.created_at,coalesce(s.execution_id,a.execution_id) AS execution_id,s.body,a.files
++    SELECT s.thread_key,s.id,s.role,s.metadata,s.created_at,coalesce(s.execution_id,a.execution_id) AS execution_id,s.body,a.files,s.client_message_id
+     FROM (SELECT *, row_number() OVER (PARTITION BY thread_key,role,body,execution_id ORDER BY created_at,id) AS occurrence
+           FROM stored WHERE body<>'') s
+     LEFT JOIN LATERAL (
+@@ -61,14 +69,14 @@ public_messages AS MATERIALIZED (
+           AND body=s.body AND occurrence=s.occurrence AND files IS NOT NULL
+     ) a ON s.role='assistant'
+     UNION ALL
+-    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body,NULL::jsonb
++    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body,NULL::jsonb,NULL::text
+     FROM missing a WHERE occurrence > (
+         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
+           AND s.execution_id IS NULL AND s.body=a.body
+           AND NOT EXISTS (SELECT FROM prompts x WHERE x.thread_key=s.thread_key
+               AND x.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
+     UNION ALL
+-    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body,files
++    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body,files,NULL::text
+     FROM unmatched a WHERE body='' OR occurrence > (
+         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
+           AND s.execution_id IS NULL AND s.body=a.body)
+diff --git a/crates/centaur-api-server/src/session_reads/tests_db.rs b/crates/centaur-api-server/src/session_reads/tests_db.rs
+index f3e0df0cc105fb4bee97a9fe9a0a6e648cb1e429..dfd44b088f3c74bd43c584d98c27432c7acfcbfe 100644
+--- a/crates/centaur-api-server/src/session_reads/tests_db.rs
++++ b/crates/centaur-api-server/src/session_reads/tests_db.rs
+@@ -32,7 +32,7 @@ async fn summary_rows_match_before_and_after_optimization() {
+           ('slack:T1:C1:1.1','live'),('slack:T1:C1:1.3','empty'),('api:parity:mine','mine');
+         INSERT INTO log_turns VALUES
+           ('live','a','completed','{}','{"ok":{"message":"answer"}}',1,2,'[2,2000000000000,"a",{}]',2,1),
+-          ('live','b','running','{"public_input":{"payload":{"slack_user_id":"U1"}}}',NULL,3,NULL,NULL,NULL,NULL),
++          ('live','b','running','{"caller":{"ApiClient":"parity"},"public_input":{"payload":{"client_user_message_id":"post-1","slack_user_id":"U1"}}}',NULL,3,NULL,NULL,NULL,NULL),
+           ('live','c','queued','{"public_input":{"payload":{"slack_user_id":"U2"}}}',NULL,4,NULL,
+            '[4,2000000000001,"c",{}]',4,4),
+           ('empty','q','queued','{"principal_id":"waiting","public_input":{"payload":{"source":"absurd_workflow"}}}',
+@@ -42,7 +42,7 @@ async fn summary_rows_match_before_and_after_optimization() {
+            1,2,'[2,2000000000010,"d",{}]',2,2);
+         INSERT INTO log_chunks VALUES ('live',3,3,'[3,2000000000000,"b",{"type":"session.user_input.requested"}]');
+         INSERT INTO session_messages(message_id,thread_key,role,parts,metadata) VALUES
+-          ('parity1','slack:T1:C1:1.1','user','[{"type":"text","text":"ask"}]','{"slack_user_id":"U1"}'),
++          ('parity1','slack:T1:C1:1.1','user','[{"type":"text","text":"ask"}]','{"api_client_id":"parity","slack_user_id":"U1"}'),
+           ('parity2','slack:T1:C1:1.1','assistant','[{"type":"text","text":"answer"}]','{}'),
+           ('parity3','slack:T1:C1:1.2','user','[{"type":"text","text":"ask <@U1>"}]','{"slack_user_id":"U2"}');
+         INSERT INTO session_executions(execution_id,thread_key,status)
+@@ -51,6 +51,29 @@ async fn summary_rows_match_before_and_after_optimization() {
+             VALUES ('slack:T1:C1:1.2','parity-old','session.execution_completed','{"result_text":"answer"}',now()+interval '1 second');
+     "#).execute(&mut *tx).await.unwrap();
+ 
++    sqlx::query(
++        "UPDATE session_messages SET client_message_id='post-1' WHERE message_id='parity1'",
++    )
++    .execute(&mut *tx)
++    .await
++    .unwrap();
++    let transcript = with_brain!(
++        true,
++        "page AS (SELECT thread_key,harness_type,updated_at FROM sessions WHERE thread_key=$1),",
++        include_str!("public_messages.sql"),
++        include_str!("transcript.sql")
++    );
++    let messages = sqlx::query(sqlx::AssertSqlSafe(
++        transcript.replace("nanocode.", "pg_temp."),
++    ))
++    .bind("slack:T1:C1:1.1")
++    .bind(Option::<String>::None)
++    .bind(100_i64)
++    .fetch_all(&mut *tx)
++    .await
++    .unwrap();
++    assert!(messages.iter().any(|m| m.get::<&str, _>("id") == "parity1"
++        && m.get::<Option<&str>, _>("client_message_id") == Some("post-1")));
+     // Compare ordered, complete database rows before any API conversion.
+     let current = with_brain!(
+         true,
+@@ -60,9 +83,15 @@ async fn summary_rows_match_before_and_after_optimization() {
+     );
+     for (view, limit, expected) in [("all_active", 50, 3), ("my", 50, 3), ("my", 1, 1)] {
+         let mut results = Vec::new();
+-        for sql in [include_str!("summaries_0096.sql"), current] {
++        for (legacy, sql) in [(true, include_str!("summaries_0096.sql")), (false, current)] {
++            // Compare every preexisting field. The active input is new.
++            let extra = if legacy {
++                "NULL::text AS active_client_message_id,"
++            } else {
++                ""
++            };
+             let sql = format!(
+-                "SELECT r.*, to_jsonb(r) AS full_row FROM ({}) r",
++                "SELECT r.*, {extra} to_jsonb(r) - 'active_client_message_id' AS full_row FROM ({}) r",
+                 sql.replace("nanocode.", "pg_temp.")
+             );
+             let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+@@ -89,6 +118,11 @@ async fn summary_rows_match_before_and_after_optimization() {
+                 .collect::<Vec<_>>();
+             for row in rows {
+                 let wire = summary(row).unwrap();
++                let own = !legacy && wire["active_execution_id"] == "b";
++                assert_eq!(
++                    wire["active_client_message_id"],
++                    if own { json!("post-1") } else { Value::Null }
++                );
+                 assert_eq!(
+                     wire["active_turn_is_workflow"],
+                     wire["active_execution_id"] == "q",
+@@ -117,5 +151,46 @@ async fn summary_rows_match_before_and_after_optimization() {
+             }
+         }
+     }
++    // Only the exact private app continuation can have a question whose
++    // opening words look like a Slack header. The actor and input must match.
++    sqlx::raw_sql(r#"
++        INSERT INTO sessions(thread_key,harness_type,status,iron_control_principal,metadata)
++            VALUES ('api:parity:p:owner','nanocode','idle','native','{}');
++        INSERT INTO thread_sessions VALUES ('api:parity:p:owner','owner');
++        INSERT INTO log_turns(scope,request_id,status,first_seq,metadata)
++        SELECT scope,id,'completed',seq,jsonb_build_object(
++          'caller',jsonb_build_object('ApiClient',client),'speaker',speaker,
++          'account_approver',jsonb_build_object('principal','prn_test','input','choice_1'),
++          'public_input',jsonb_build_object('payload',jsonb_build_object(
++            'source',source,'client_user_message_id',input,'text',words)))::text
++        FROM (VALUES
++            ('owner','real',1,'parity','prn_test','choice_1','api','Slack requester identity question'),
++            ('owner','other',2,'other','prn_test','choice_1','api','Slack requester identity wrong client'),
++            ('owner','invalid',3,'parity','prn_other','choice_1','api','# Requester Context wrong user'),
++            ('owner','slack',4,'parity','prn_test','choice_1','slackbotv2','# Requester Context Slack'),
++            ('owner','other-input',5,'parity','prn_test','choice_2','api','# Requester Context wrong input'),
++            ('live','public',6,'parity','prn_test','choice_1','api','# Requester Context room')
++        ) AS input(scope,id,seq,client,speaker,input,source,words);
++    "#).execute(&mut *tx).await.unwrap();
++    for (key, expected) in [
++        ("api:parity:p:owner", vec!["brain-input:real"]),
++        ("slack:T1:C1:1.1", vec![]),
++    ] {
++        let messages = sqlx::query(sqlx::AssertSqlSafe(
++            transcript.replace("nanocode.", "pg_temp."),
++        ))
++        .bind(key)
++        .bind(Option::<String>::None)
++        .bind(100_i64)
++        .fetch_all(&mut *tx)
++        .await
++        .unwrap();
++        let projected = messages
++            .iter()
++            .map(|r| r.get::<&str, _>("id"))
++            .filter(|id| id.starts_with("brain-input:"))
++            .collect::<Vec<_>>();
++        assert_eq!(projected, expected);
++    }
+     tx.rollback().await.unwrap();
+ }
+diff --git a/crates/centaur-brain/src/admission.rs b/crates/centaur-brain/src/admission.rs
+index 510fcb55e61f6e8fc545fb36afe7ce9b8717a241..baeaab0b8ffa1b59949e84243e5909f9a6ee3d45 100644
+--- a/crates/centaur-brain/src/admission.rs
++++ b/crates/centaur-brain/src/admission.rs
+@@ -82,7 +82,6 @@ fn room_authority(running: &Running) -> Option<String> {
+     }
+     let claims = decode_jwt_claims(&running.token.as_ref()?.token).ok()?;
+     (ThreadKey::parse(&claims.thread_key).is_ok_and(|key| key.is_shared_room())
+-        && claims.private_hosts.is_some()
+         && room_grant(&claims))
+     .then_some(claims.thread_key)
+ }
+@@ -328,6 +327,14 @@ mod tests {
+                         "pending",
+                         (Some(JoinRoom), Some(JoinRoom)),
+                     ),
++                    // Unknown trace visibility stays private in the executor.
++                    // It never adds a personal credential to a room grant.
++                    (
++                        |_, hosts| *hosts = None,
++                        Value::Null,
++                        "pending",
++                        (Some(JoinRoom), Some(JoinRoom)),
++                    ),
+                     (ROOM, Value::Null, "allowed", (Some(JoinRoom), None)),
+                     (ROOM, json!({"channel": "C1"}), "pending", (None, None)),
+                     (ROOM, json!(false), "pending", (None, None)),
+@@ -369,8 +376,7 @@ mod tests {
+                 json!({"tool_token": {"token": "junk", "expires_at": 1}}),
+                 json!({"tool_token": turn_token(key, ROOM), "bot_tool_token": turn_token(key, ROOM)}),
+             ];
+-            let closed: [TokenChange; 3] = [
+-                |_, hosts| *hosts = None,
++            let closed: [TokenChange; 2] = [
+                 |grant, _| grant.fallback_principal = Some("prn_bot".into()),
+                 |grant, hosts| {
+                     NAMED(grant, hosts);

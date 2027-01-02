@@ -403,7 +403,7 @@ def _refresh_skill_dirs(workspace_dir: Path) -> int:
     for skills_src in _skill_sources():
         copied += _copy_skill_dir(skills_src, workspace_skills)
 
-    if workspace_skills.is_dir():
+    if workspace_skills.is_dir() and os.environ.get("CENTAUR_WORKLOAD") != "workflow-host":
         claude_dir = workspace_dir / ".claude"
         claude_dir.mkdir(parents=True, exist_ok=True)
         claude_skills = claude_dir / "skills"

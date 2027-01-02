@@ -121,6 +121,7 @@ jobs:
             '^\.github/nextest\.toml$' \
             '^\.github/nextest-standalone\.toml$' \
             '^crates/harness-server/' \
+            '^crates/centaur-turn-protocol/' \
             '^crates/harness-server-conformance/' \
             '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'

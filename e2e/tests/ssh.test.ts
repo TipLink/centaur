@@ -9,9 +9,11 @@
 // on the shared kind node, and pauses the sandbox when it is done.
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { api, eventually, ironControl, model, releaseSandboxesAfterAll, slack, sshGateway, turnTimeoutMs, type Thread } from '../lib'
+import { api, eventually, ironControl, model, releaseSandboxesAfterAll, sshGateway, turnTimeoutMs } from '../lib'
+import { agentWorkflow } from '../lib/workflows'
 
 releaseSandboxesAfterAll()
+const newAgent = agentWorkflow('ssh')
 
 const consoleApi = ironControl.api
 // Marks the keys this file creates, so they can be found and removed.
@@ -42,15 +44,10 @@ async function createKey(): Promise<{ id: string; publicKey: string }> {
 }
 
 /** Grants the key to the principal of the thread's sandbox proxy; returns the grant id. */
-async function grantToConversation(thread: Thread, keyId: string): Promise<string> {
-  const [sandbox] = await thread.sandboxes()
-  const { principal } = await ironControl.proxy(sandbox!.id)
-  const { data: record } = await consoleApi.ok(
-    'GET',
-    `/api/v1/principals/lookup/${encodeURIComponent(principal.foreignId)}`
-  )
+async function grantToConversation(sandboxId: string, keyId: string): Promise<string> {
+  const principalId = await ironControl.proxyPrincipalId(sandboxId)
   const { data: grant } = await consoleApi.ok('POST', '/api/v1/grants', {
-    data: { principal_id: record.id, ssh_key_secret_id: keyId }
+    data: { principal_id: principalId, ssh_key_secret_id: keyId }
   })
   return grant.id
 }
@@ -67,12 +64,13 @@ test('a granted SSH key reaches allowed destinations until revoked, ending live 
 
   // No key is granted yet, so the proxy refuses the connection.
   const denied = model.runs(remoteCat, 'Denied.')
-  const thread = await slack.mention('--codex Read the remote marker.', denied)
-  expect((await thread.nextTurn()).reply).toBe('Denied.')
+  const thread = newAgent()
+  const first = await thread.turn(denied)
+  expect(first.reply).toBe('Denied.')
   expect(fields(await model.commandOutput(denied)).exit).toBe(REFUSED)
 
   const key = await createKey()
-  let grantId = await grantToConversation(thread, key.id)
+  let grantId = await grantToConversation(first.sandbox.id, key.id)
 
   // Authorization is checked per connection, so the grant applies at once.
   const granted = model.runs(
@@ -90,8 +88,9 @@ test('a granted SSH key reaches allowed destinations until revoked, ending live 
     ].join('\n'),
     'Connected.'
   )
-  await thread.mention('Read it again.', granted)
-  expect((await thread.nextTurn()).reply).toBe('Connected.')
+  const grantedTurn = await thread.turn(granted)
+  expect(grantedTurn.sandbox.id).toBe(first.sandbox.id)
+  expect(grantedTurn.reply).toBe('Connected.')
   const output = fields(await model.commandOutput(granted))
   expect(output).toMatchObject({
     who: 'dev',
@@ -110,12 +109,13 @@ test('a granted SSH key reaches allowed destinations until revoked, ending live 
 
   await consoleApi.ok('DELETE', `/api/v1/grants/${grantId}`)
   const revoked = model.runs(remoteCat, 'Denied again.')
-  await thread.mention('Read it once more.', revoked)
-  expect((await thread.nextTurn()).reply).toBe('Denied again.')
+  const revokedTurn = await thread.turn(revoked)
+  expect(revokedTurn.sandbox.id).toBe(first.sandbox.id)
+  expect(revokedTurn.reply).toBe('Denied again.')
   expect(fields(await model.commandOutput(revoked)).exit).toBe(REFUSED)
 
   // A live connection ends once its grant is revoked.
-  grantId = await grantToConversation(thread, key.id)
+  grantId = await grantToConversation(first.sandbox.id, key.id)
   // A detached connection outlives the turn. Its remote loop records its pid,
   // then writes until the connection closes and the write fails.
   const pidFile = `/workspace/live-${randomUUID().slice(0, 8)}.pid`
@@ -124,8 +124,9 @@ test('a granted SSH key reaches allowed destinations until revoked, ending live 
     `setsid nohup remote-ssh exec --url ${sshGateway.url} -- sh -c '${loop}' > /dev/null 2>&1 < /dev/null &`,
     'Connected.'
   )
-  await thread.mention('Open a connection.', connect)
-  expect((await thread.nextTurn()).reply).toBe('Connected.')
+  const connectTurn = await thread.turn(connect)
+  expect(connectTurn.sandbox.id).toBe(first.sandbox.id)
+  expect(connectTurn.reply).toBe('Connected.')
 
   const alive = async () => (await sshGateway.exec(`kill -0 "$(cat ${pidFile})" 2>/dev/null && echo alive || echo gone`)) === 'alive'
   await eventually('the remote loop to start', 60_000, async () => ((await alive()) ? true : undefined))

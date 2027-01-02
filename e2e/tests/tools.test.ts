@@ -14,8 +14,10 @@
 import { expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { api, CHANNEL, model, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
+import { agentWorkflow } from '../lib/workflows'
 
 releaseSandboxesAfterAll()
+const newAgent = agentWorkflow('tools')
 
 /** `name=value` lines a command printed, keyed by name. */
 function fields(output: string): Record<string, string> {
@@ -24,32 +26,40 @@ function fields(output: string): Record<string, string> {
 
 test('allowlisted tools mount as CLIs the harness can call, and others do not', async () => {
   const marker = `e2e-${randomUUID().slice(0, 8)}`
-  const script = model.runs(
+  // A long shell call can return partial output. Ask for each interface
+  // separately so the model observes the result of every check.
+  const checks = [
     [
       `echo "catalog=$(centaur-tools list | cut -f1 | sort | paste -sd, -)"`,
       `echo "demo_dir=$(centaur-tools which demo)"`,
       `echo "demo_shim=$(command -v demo)"`,
-      `echo "ssh_shim=$(command -v remote-ssh)"`,
+      `echo "ssh_shim=$(command -v remote-ssh)"`
+    ],
+    [
       `demo --help > /tmp/demo-help; echo "help_exit=$?"`,
       `echo "help_lists_health=$(grep -c health /tmp/demo-help)"`,
       // The CLI path a harness takes: the shim runs the package's typer app.
       `demo health > /tmp/demo-health; echo "health_exit=$?"`,
       `echo "health=$(python3 -c 'import json; d = json.load(open("/tmp/demo-health")); print(d["ok"], d["details"]["pong"])')"`,
-      `remote-ssh --help > /dev/null; echo "ssh_help_exit=$?"`,
+      `remote-ssh --help > /dev/null; echo "ssh_help_exit=$?"`
+    ],
+    [
       // The Python-client path workflows take: a client method with JSON arguments.
       `echo "call=$(centaur-tools call demo echo '{"message": "${marker}"}')"`,
       `centaur-tools call demo echo '{"msg": "wrong"}' 2> /tmp/bad-call; echo "bad_call_exit=$?"`,
-      `echo "bad_call_usage=$(grep -c 'invalid arguments for echo' /tmp/bad-call)"`,
+      `echo "bad_call_usage=$(grep -c 'invalid arguments for echo' /tmp/bad-call)"`
+    ],
+    [
       // Baked into the image under TOOLS_PATH, but not allowlisted.
       `echo "slack_in_image=$(test -f /opt/centaur/tools/productivity/slack/pyproject.toml && echo yes || echo no)"`,
       `command -v slack > /dev/null; echo "slack_shim_exit=$?"`,
       `centaur-tools run slack --help 2> /tmp/slack-run; echo "slack_run_exit=$?"`,
       `echo "slack_run_error=$(cat /tmp/slack-run)"`
-    ].join('\n'),
-    'Tools checked.'
-  )
-  const thread = await slack.mention('--codex Check the mounted tools.', script)
-  const turn = await thread.nextTurn()
+    ]
+  ]
+  const script = model.sequence(checks.map(lines => ({ run: lines.join('\n') })), 'Tools checked.')
+  const thread = newAgent()
+  const turn = await thread.turn(script)
   expect(turn.reply).toBe('Tools checked.')
   expect(turn.execution.status).toBe('completed')
 
@@ -101,8 +111,9 @@ test('Code Mode connectors are found and called from the sandbox under the tool 
     ].join('\n'),
     'Connectors checked.'
   )
-  const thread = await slack.mention(`--codex Check the connectors. ${marker}`, script)
-  const turn = await thread.nextTurn()
+  await slack.post(`Check the connectors. ${marker}`)
+  const thread = newAgent()
+  const turn = await thread.turn(script)
   expect(turn.reply).toBe('Connectors checked.')
   expect(turn.execution.status).toBe('completed')
 
@@ -117,7 +128,7 @@ test('Code Mode connectors are found and called from the sandbox under the tool 
     declares_history: expect.stringMatching(/^[1-9]/),
     exec_exit: '0'
   })
-  // The connector read the thread's own message back through Centaur's Slack
+  // The connector read the marker back through Centaur's Slack
   // API, and saw the session's calling context.
   expect(JSON.parse(output.cell!)).toEqual({ seen: true, thread: thread.key })
 

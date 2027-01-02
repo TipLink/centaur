@@ -73,6 +73,16 @@ impl From<ThreadKeyError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Self::Runtime(SessionRuntimeError::Brain(
+            error @ centaur_session_runtime::BrainError::Retired,
+        )) = &self
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"session_retired","error":error.to_string()})),
+            )
+                .into_response();
+        }
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::SlackUploadUnconfirmed => StatusCode::CONFLICT,
@@ -280,6 +290,16 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use centaur_iron_control::{IronControlError, PrincipalDerivationError};
+
+    #[tokio::test]
+    async fn retired_rooms_get_a_stable_conflict_instead_of_a_retry() {
+        let error = SessionRuntimeError::Brain(centaur_session_runtime::BrainError::Retired);
+        let response = ApiError::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "session_retired");
+    }
 
     #[tokio::test]
     async fn approval_rejections_have_a_safe_typed_reason() {

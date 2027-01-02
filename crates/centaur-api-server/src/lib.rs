@@ -174,7 +174,10 @@ mod tests {
         )
     }
 
-    async fn test_session(name: &str) -> Option<(PgSessionStore, centaur_session_core::ThreadKey)> {
+    async fn test_session(
+        name: &str,
+        harness: centaur_session_core::HarnessType,
+    ) -> Option<(PgSessionStore, centaur_session_core::ThreadKey)> {
         let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("SESSION_SQLX_TEST_DATABASE_URL"))
         else {
@@ -189,21 +192,13 @@ mod tests {
             centaur_session_core::ThreadKey::parse(format!("test:{name}-{}", uuid::Uuid::new_v4()))
                 .unwrap();
         store
-            .create_or_get_session(
-                &key,
-                &centaur_session_core::HarnessType::Codex,
-                None,
-                json!({}),
-                Default::default(),
-            )
+            .create_or_get_session(&key, &harness, None, json!({}), Default::default())
             .await
             .unwrap();
         Some((store, key))
     }
 
-    async fn signed_test_brain(
-        key: &centaur_session_core::ThreadKey,
-    ) -> (
+    async fn signed_test_brain() -> (
         centaur_session_runtime::BrainClient,
         tokio::task::JoinHandle<()>,
     ) {
@@ -218,9 +213,12 @@ mod tests {
         use futures_util::{StreamExt, stream};
         let (pem, public) = pair();
         let verifier = Arc::new(TurnTokenVerifier::from_pem(public.as_bytes()).unwrap());
-        let expected = key.to_string();
         let brain = axum::Router::new()
             .route("/v1/threads/{key}", get(|| async { Json(json!({})) }))
+            .route(
+                "/v1/threads/{key}/user-input",
+                get(|| async { Json(json!({"requests":[]})) }),
+            )
             .route(
                 "/v1/threads/{key}/turns",
                 post(|| async {
@@ -244,7 +242,9 @@ mod tests {
                 }),
             )
             .route_layer(middleware::from_fn(
-                move |req: Request<Body>, next: Next| {
+                move |axum::extract::Path(expected): axum::extract::Path<String>,
+                      req: Request<Body>,
+                      next: Next| {
                     verifier
                         .verify_brain_request(
                             bearer(req.headers()[header::AUTHORIZATION].to_str().unwrap()).unwrap(),
@@ -349,13 +349,16 @@ mod tests {
         use futures_util::StreamExt;
         use sha2::{Digest, Sha256};
 
-        let Some((store, _)) = test_session("api-client").await else {
+        let Some((store, _)) =
+            test_session("api-client", centaur_session_core::HarnessType::Nanocode).await
+        else {
             return;
         };
         let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
             return;
         };
-        let pool = PgPool::connect(&url).await.unwrap();
+        // Count only this fixture's channels even when the permission tests run concurrently.
+        let pool = crate::delegation_tests::private_console(&url, &uuid::Uuid::new_v4()).await;
         let admin = centaur_console_db::system_user_id(&pool).await.unwrap();
         let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()));
         let key = ThreadKey::parse("slack:T123:C_GENERAL:1700000000.000100").unwrap();
@@ -400,7 +403,7 @@ mod tests {
         .unwrap();
         let client = centaur_console_db::oid("acl", id);
         let service = centaur_console_db::oid("prn", service);
-        let (brain, server) = signed_test_brain(&key).await;
+        let (brain, server) = signed_test_brain().await;
         let runtime = SessionRuntime::new(
             store.clone(),
             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
@@ -484,12 +487,13 @@ mod tests {
             ok,
         )
         .await;
-        let restarted = call(&write, &native, "", Some(&restart), ok).await;
-        let body = to_bytes(restarted.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap()["harness_switched"],
-            true
-        );
+        // The omitted selection already used Brain. An explicit repeat must
+        // preserve the session, including when an old client asks to restart.
+        let repeated = call(&write, &native, "", Some(&restart), ok).await;
+        let body = to_bytes(repeated.into_body(), usize::MAX).await.unwrap();
+        let repeated: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(repeated["harness_type"], "nanocode");
+        assert_eq!(repeated["harness_switched"], false);
 
         let message = json!({"messages":[{
             "role":"user", "parts":[{"type":"text","text":"hello"}],
@@ -1358,13 +1362,19 @@ mod tests {
 
     #[tokio::test]
     async fn append_messages_strips_forged_requester_before_persistence() {
-        let Some((store, key)) = test_session("append").await else {
+        let Some((store, key)) =
+            test_session("append", centaur_session_core::HarnessType::Nanocode).await
+        else {
             return;
         };
-        let app = build_router_with_runtime(
+        let (brain, server) = signed_test_brain().await;
+        let runtime = super::SessionRuntime::new(
             store.clone(),
             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
-        );
+            TestSessionPrincipalRegistrar,
+        )
+        .with_brain(Some(Arc::new(brain)));
+        let app = super::build_router_with_session_runtime(runtime, test_auth());
         let payload = json!({"messages": [{
             "role": "user",
             "parts": [{"type":"text","text":"hi"}],
@@ -1387,11 +1397,14 @@ mod tests {
             store.list_messages(&key).await.unwrap()[0].metadata,
             json!({"source":"test"})
         );
+        server.abort();
     }
 
     #[tokio::test]
-    async fn execute_replays_the_same_key_and_reports_the_active_owner_for_another() {
-        let Some((store, key)) = test_session("execute").await else {
+    async fn host_replay_keeps_the_active_owner_but_interactive_execute_cannot_drive_it() {
+        let Some((store, key)) =
+            test_session("execute", centaur_session_core::HarnessType::Codex).await
+        else {
             return;
         };
         let owner = store
@@ -1401,13 +1414,40 @@ mod tests {
             .execution
             .execution_id;
         store.mark_execution_running(&owner).await.unwrap();
-        let app = build_router_with_runtime(
-            store,
+        use axum::response::IntoResponse;
+        let host = super::SessionRuntime::new(
+            store.clone(),
             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            TestSessionPrincipalRegistrar,
         );
+        let app = super::build_router_with_session_runtime(host.clone(), test_auth());
         for (idempotency_key, expected) in
             [("first", StatusCode::OK), ("second", StatusCode::CONFLICT)]
         {
+            let replay = host
+                .enqueue_session_execution_request(
+                    &key,
+                    centaur_session_runtime::ExecuteSessionInput {
+                        idempotency_key: Some(idempotency_key.to_owned()),
+                        input_lines: vec!["{}".to_owned()],
+                        metadata: None,
+                        idle_timeout_ms: None,
+                        max_duration_ms: None,
+                    },
+                )
+                .await;
+            if expected == StatusCode::OK {
+                let existing = replay.unwrap();
+                assert!(!existing.created);
+                assert_eq!(existing.execution.execution_id, owner);
+            } else {
+                let conflict = super::ApiError::from(replay.unwrap_err()).into_response();
+                assert_eq!(conflict.status(), expected);
+                let bytes = to_bytes(conflict.into_body(), usize::MAX).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["execution_id"], owner);
+                assert_eq!(body["code"], "execution_active");
+            }
             let response = app
                 .clone()
                 .oneshot(
@@ -1424,17 +1464,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let status = response.status();
-            let body: Value =
-                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                    .unwrap();
-            assert_eq!(status, expected, "{body}");
-            assert_eq!(body["execution_id"], owner);
-            if status == StatusCode::OK {
-                assert_eq!(body["created"], false);
-            } else {
-                assert_eq!(body["code"], "execution_active");
-            }
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let active = store
+                .active_execution_for_thread(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(active.execution_id, owner);
         }
     }
 
@@ -1605,7 +1641,12 @@ mod tests {
             TurnTokenSigner, TurnTokenVerifier, bearer, testing::pair,
         };
         use centaur_session_runtime::{BrainClient, SessionRuntime};
-        let Some((store, _)) = test_session("question-proxy").await else {
+        let Some((store, _)) = test_session(
+            "question-proxy",
+            centaur_session_core::HarnessType::Nanocode,
+        )
+        .await
+        else {
             return;
         };
         let key =
@@ -3221,11 +3262,13 @@ mod tests {
         let client_b_id = oid("acl", id_b);
 
         let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()));
+        let (brain, server) = signed_test_brain().await;
         let runtime = SessionRuntime::new(
             store.clone(),
             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
             registrar,
-        );
+        )
+        .with_brain(Some(Arc::new(brain)));
         let console_cfg = ConsoleSessionConfig::from_settings(
             Some(
                 "test-only-console-session-secret-000000000000000000000000000000000000000000000000",
@@ -3301,7 +3344,7 @@ mod tests {
             &format!("/api/session/{key_a}"),
             &tok_a,
             Some(json!({
-                "harness_type": "codex",
+                "harness_type": "nanocode",
                 "metadata": {"owner_email": reader_email},
             })),
             None,
@@ -3326,7 +3369,7 @@ mod tests {
             &format!("/api/session/{key_a_backup}"),
             &tok_a,
             Some(json!({
-                "harness_type": "codex",
+                "harness_type": "nanocode",
                 "principal": prn_backup_a,
                 "metadata": {"owner_email": reader_email},
             })),
@@ -3344,7 +3387,7 @@ mod tests {
             &format!("/api/session/api:{client_a_id}:t-unattached"),
             &tok_a,
             Some(json!({
-                "harness_type": "codex",
+                "harness_type": "nanocode",
                 "principal": oid("prn", pid_shared_b),
             })),
             None,
@@ -3518,7 +3561,7 @@ mod tests {
             store
                 .create_or_get_session(
                     &tk,
-                    &HarnessType::Codex,
+                    &HarnessType::Nanocode,
                     None,
                     json!({}),
                     Default::default(),
@@ -3598,7 +3641,7 @@ mod tests {
                 Method::POST,
                 &format!("/api/session/{slack_allowed}"),
                 &tok_a,
-                Some(json!({"harness_type": "codex"})),
+                Some(json!({"harness_type": "nanocode"})),
                 None
             )
             .await
@@ -3634,7 +3677,7 @@ mod tests {
             (Method::GET, "", None),
             (Method::GET, "/transcript", None),
             (Method::GET, "/events", None),
-            (Method::POST, "", Some(json!({"harness_type": "codex"}))),
+            (Method::POST, "", Some(json!({"harness_type": "nanocode"}))),
             (Method::POST, "/messages", Some(msg.clone())),
             (Method::POST, "/interrupt", Some(json!({"reason": "stop"}))),
         ] {
@@ -3752,7 +3795,7 @@ mod tests {
             (
                 Method::POST,
                 "",
-                Some(json!({"harness_type": "codex", "principal": prn_backup_a})),
+                Some(json!({"harness_type": "nanocode", "principal": prn_backup_a})),
             ),
             (Method::POST, "/messages", Some(msg)),
             (Method::POST, "/interrupt", Some(json!({"reason": "stop"}))),
@@ -3833,6 +3876,7 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
+        server.abort();
     }
 
     #[derive(Default)]

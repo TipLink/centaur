@@ -1,11 +1,11 @@
 //! Translates nanocode agent events into the Codex app-server notifications
-//! every Centaur harness speaks, through harness-server's turn normalizer.
+//! every Centaur harness speaks, through the shared turn normalizer.
 //! Tool calls become Codex `mcpToolCall` items, which the normalizer does not
 //! model, so this writes them in the app-server wire shape itself.
 
 use std::collections::{HashMap, HashSet};
 
-use harness_server::{
+use centaur_turn_protocol::{
     BridgeConfig, CodexTurnNormalizer, NormalizedContent, NormalizedEvent,
     notification_to_wire_value, protocol::ServerNotification,
 };
@@ -817,7 +817,11 @@ mod tests {
     fn a_streamed_answer_becomes_an_app_server_turn() {
         let (mut turn, opening) = Turn::start("thread-1", "turn-1", true, 0);
         assert_eq!(methods(&opening), ["thread/started", "turn/started"]);
-        assert_eq!(parse(&opening[0])["params"]["thread"]["id"], "thread-1");
+        let started = parse(&opening[0]);
+        let thread = &started["params"]["thread"];
+        assert_eq!(thread["id"], "thread-1");
+        assert_eq!(thread["cliVersion"], "centaur-brain");
+        assert_eq!(thread["modelProvider"], "nanocode");
 
         let delta = |text: &str| json!({"item_id": "msg-1", "phase": "final_answer", "text": text});
         let first = turn.event("assistant.delta", &delta("Hi"), 0);

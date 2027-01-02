@@ -57,7 +57,7 @@ jobs:
             else
               echo "run_policy=false" >> "$GITHUB_OUTPUT"
             fi
-            if printf '%s\n' "$changed_files" | grep -Eq '^(services/sandbox/|crates/harness-server/|crates/centaur-codemode|tools/|connectors/|workflows/|harness/|\.github/scripts/probe-agent-harness-image\.sh$|\.github/workflows/validate-images\.yml$)'; then
+            if printf '%s\n' "$changed_files" | grep -Eq '^(services/sandbox/|crates/harness-server/|crates/centaur-turn-protocol/|crates/centaur-codemode|tools/|connectors/|workflows/|harness/|\.github/scripts/probe-agent-harness-image\.sh$|\.github/workflows/validate-images\.yml$)'; then
               echo "probe_agent=true" >> "$GITHUB_OUTPUT"
             else
               echo "probe_agent=false" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,1219 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 895bdeb405f12218d2f776b95c209e7df3d84be8..5a7158c85d2b6511513869e5053796d8e383480d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -673,6 +673,7 @@ version = "0.1.0"
+ dependencies = [
+  "aws-lc-rs",
+  "base64 0.23.1",
++ "centaur-session-core",
+  "jsonwebtoken",
+  "serde",
+  "serde_json",
+diff --git a/crates/centaur-codemode-protocol/Cargo.toml b/crates/centaur-codemode-protocol/Cargo.toml
+index 8f9ab7f55d7bf5a60b64c65f44fb83cf22648bad..65d2d3ec45c5f7dbdc2de38f42845bf47ee6ee3a 100644
+--- a/crates/centaur-codemode-protocol/Cargo.toml
++++ b/crates/centaur-codemode-protocol/Cargo.toml
+@@ -14,6 +14,7 @@ testing = []
+ [dependencies]
+ aws-lc-rs = "1"
+ base64.workspace = true
++centaur-session-core.workspace = true
+ jsonwebtoken = { workspace = true, features = ["use_pem"] }
+ serde.workspace = true
+ serde_json.workspace = true
+diff --git a/crates/centaur-codemode-protocol/src/account.rs b/crates/centaur-codemode-protocol/src/account.rs
+index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..f87b351527a9f2bbc1d3dae79a45ea0a2c30a5c1 100644
+--- a/crates/centaur-codemode-protocol/src/account.rs
++++ b/crates/centaur-codemode-protocol/src/account.rs
+@@ -71,6 +71,65 @@ fn one_day() -> u32 {
+     24
+ }
+ 
++/// A display label is never permission to send. Both the owner view and the
++/// final decision decode the same stored action. A new action must choose
++/// its confirmation here before it can be used.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
++#[serde(rename_all = "lowercase")]
++pub enum RequiredDecision {
++    Allow,
++    Send,
++}
++
++/// The account grant and the person have already been verified. These are
++/// the only ways an action can proceed. A continuation does no provider I/O.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Plan {
++    Approve(RequiredDecision),
++    ReadPass,
++    ContinuePrivately,
++    Unavailable,
++}
++
++impl Plan {
++    pub fn decision(self) -> Option<RequiredDecision> {
++        match self {
++            Self::Approve(decision) => Some(decision),
++            Self::ReadPass | Self::ContinuePrivately | Self::Unavailable => None,
++        }
++    }
++}
++
++/// Classify only the chat. This never proves membership or account ownership.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Chat {
++    Personal,
++    Shared,
++    /// Non-native chats (including Slack DMs) and cases have separate
++    /// enrollment rules. None supports personal reads or receives raw results.
++    Other,
++}
++
++impl Chat {
++    pub fn from_thread(thread: &str) -> Self {
++        use centaur_session_core::{AppChat, ThreadKey};
++        match ThreadKey::parse(thread).ok().and_then(|k| k.app_chat()) {
++            Some(AppChat::Personal) => Self::Personal,
++            Some(AppChat::Shared) => Self::Shared,
++            Some(AppChat::Case) | None => Self::Other,
++        }
++    }
++
++    /// No private result, including an error, may enter a shared conversation.
++    pub fn result(self, value: Value) -> Option<Value> {
++        if self == Self::Personal {
++            Some(value)
++        } else {
++            receipt(&value)
++        }
++    }
++}
++
+ impl Action {
+     pub fn app(&self) -> &'static str {
+         match self {
+@@ -81,12 +140,63 @@ impl Action {
+             Self::SlackHistory { .. } | Self::SlackSend { .. } => "slack",
+         }
+     }
++
++    /// One decision table for the model tool, stored approvals and executor.
++    /// This table only narrows grants. For example, Slack ingress withholds
++    /// the Slack account itself, even in a DM.
++    pub fn plan(&self, chat: Chat) -> Plan {
++        use Plan::{Approve, ContinuePrivately, ReadPass, Unavailable};
++        use RequiredDecision::{Allow, Send};
++        match (self, chat) {
++            (Self::ReadDraft { .. }, Chat::Personal) => Approve(Allow),
++            (Self::SlackHistory { .. }, Chat::Personal) => ReadPass,
++            (Self::ReadDraft { .. } | Self::SlackHistory { .. }, Chat::Shared) => ContinuePrivately,
++            (Self::ReadDraft { .. } | Self::SlackHistory { .. }, Chat::Other) => Unavailable,
++            (Self::CreateDraft { .. } | Self::ReplaceDraft { .. }, _) => Approve(Allow),
++            (Self::SendEmail { .. } | Self::SlackSend { .. }, _) => Approve(Send),
++        }
++    }
++}
++
++/// What a finished write may tell a chat that other people can read: that it
++/// ran, and its ID. Every channel problem gets the same reason, because the
++/// difference can reveal a private channel. `None` means an unknown result, so
++/// the write may have run.
++pub fn receipt(result: &Value) -> Option<Value> {
++    let id = |key: &str, valid: fn(&str) -> bool| result[key].as_str().filter(|id| valid(id));
++    match result["sent"].as_bool() {
++        Some(true) => id("message_id", valid_id)
++            .map(|id| json!({"sent":true,"message_id":id}))
++            .or_else(|| id("ts", slack_timestamp).map(|ts| json!({"sent":true,"ts":ts}))),
++        Some(false) => {
++            let reason = match result["reason"].as_str()? {
++                "not_found" | "not_allowed" | "ambiguous" => "channel_unavailable",
++                reason @ ("external" | "too_long" | "channel_unavailable") => reason,
++                _ => "unavailable",
++            };
++            Some(json!({"sent":false,"reason":reason}))
++        }
++        None => id("draft_id", valid_id).map(|id| json!({"draft_id":id})),
++    }
+ }
+ 
+ // Bind both the stable provider identity and the label shown to the approver.
+ #[derive(Clone)]
+ pub struct Operation(Value);
+ 
++/// Retain the verified action when reconstructing the provider request.
++/// No decision depends on an HTTP verb, URL suffix or display label.
++pub struct Resolved {
++    pub action: Action,
++    target: Operation,
++}
++
++impl Resolved {
++    pub fn value(&self) -> &Value {
++        self.target.value()
++    }
++}
++
+ impl Operation {
+     pub fn value(&self) -> &Value {
+         &self.0
+@@ -96,9 +206,11 @@ impl Operation {
+     /// URL, method, raw MIME or bearer crosses the approval boundary.
+     pub fn propose(grant: &Value, action: Action) -> Option<Self> {
+         let target = Self::target(grant, action.clone())?;
+-        Some(Self(
+-            json!({"grant":grant,"action":action,"display":target.value()["display"]}),
+-        ))
++        Some(Self::proposal(grant, &action, &target))
++    }
++
++    fn proposal(grant: &Value, action: &Action, target: &Self) -> Self {
++        Self(json!({"grant":grant,"action":action,"display":target.value()["display"]}))
+     }
+ 
+     fn target(grant: &Value, action: Action) -> Option<Self> {
+@@ -120,33 +232,34 @@ impl Operation {
+     }
+ 
+     /// Rebuild the approved operation, including the entire confirmation.
+-    pub fn resolve(raw: &str, binding: &str) -> Option<Self> {
++    pub fn resolve(raw: &str, binding: &str) -> Option<Resolved> {
+         let proposal: Value = serde_json::from_str(raw).ok()?;
+         let grant = &proposal["grant"];
+         let action: Action = serde_json::from_value(proposal["action"].clone()).ok()?;
+-        if grant["binding"] != binding || Self::propose(grant, action.clone())?.value() != &proposal
+-        {
++        if grant["binding"] != binding {
+             return None;
+         }
+-        Self::target(grant, action)
+-    }
+-
+-    /// Whether this resolved operation only reads Slack history. A read pass
+-    /// runs nothing else, and an approval never runs this.
+-    pub fn reads_slack(&self) -> bool {
+-        self.0["display"]["service"] == "Slack" && self.0["method"] == "GET"
++        let target = Self::target(grant, action.clone())?;
++        (Self::proposal(grant, &action, &target).value() == &proposal)
++            .then_some(Resolved { action, target })
+     }
+ 
+-    /// A proposed Slack read its owner has yet to open privately or share. It
+-    /// names no account binding, so nothing can run from this record.
+-    pub fn slack_choice(&self, now: &str) -> Option<Self> {
++    /// The owner can continue the question in a private chat. No binding or
++    /// executable operation crosses over. Gmail still requires a fresh approval.
++    pub fn private_choice(&self, now: &str) -> Option<Self> {
+         let read = &self.0["action"];
+-        (read["action"] == "slack_history").then(|| {
+-            Self(
+-                json!({"grant":{"app":"slack"},"choice":{"channel_name":read["channel_name"],
+-                "hours":read["hours"],"question":read["question"],"created_at":now}}),
+-            )
+-        })
++        let choice = match read["action"].as_str()? {
++            "slack_history" => json!({"channel_name":read["channel_name"],
++                "hours":read["hours"],"question":read["question"],"created_at":now}),
++            "read_draft" => {
++                let draft = read["draft_id"].as_str()?;
++                json!({"question":format!("Read my Gmail draft {draft}."),"created_at":now})
++            }
++            _ => return None,
++        };
++        Some(Self(
++            json!({"grant":{"app":self.0["grant"]["app"]},"choice":choice}),
++        ))
+     }
+ 
+     pub fn gmail(account: &str, action: Action) -> Option<Self> {
+@@ -849,12 +962,12 @@ mod tests {
+             json!({"action":"slack_history","channel_name":"partner-x","question":"What is new?"});
+         let proposal = propose(&grant, read.clone()).unwrap();
+         let resolved = Operation::resolve(&proposal.value().to_string(), "bound").unwrap();
+-        assert!(resolved.reads_slack());
++        assert_eq!(resolved.action.plan(Chat::Personal), Plan::ReadPass);
+         assert_eq!(resolved.value()["channel_name"], "partner-x");
+         assert_eq!(resolved.value()["hours"], 24);
+         assert!(Operation::resolve(&proposal.value().to_string(), "other").is_none());
+         // The saved choice keeps the request, and nothing can run from it.
+-        let choice = proposal.slack_choice("2030-01-01T00:00:00Z").unwrap();
++        let choice = proposal.private_choice("2030-01-01T00:00:00Z").unwrap();
+         assert_eq!(
+             choice.value(),
+             &json!({"grant":{"app":"slack"},"choice":{"channel_name":"partner-x","hours":24,
+@@ -891,9 +1004,108 @@ mod tests {
+         let mut sender = grant;
+         sender["send"] = json!(true);
+         let send = propose(&sender, send).unwrap();
+-        assert!(send.slack_choice("2030-01-01T00:00:00Z").is_none());
++        assert!(send.private_choice("2030-01-01T00:00:00Z").is_none());
+         let send = Operation::resolve(&send.value().to_string(), "bound").unwrap();
+-        assert!(!send.reads_slack());
++        assert_eq!(
++            send.action.plan(Chat::Personal),
++            Plan::Approve(RequiredDecision::Send)
++        );
++    }
++
++    #[test]
++    fn account_policy_covers_every_surface_before_and_after_reconstruction() {
++        use Plan::{Approve, ContinuePrivately, ReadPass, Unavailable};
++        let allow = Approve(RequiredDecision::Allow);
++        let send = Approve(RequiredDecision::Send);
++        let gmail = json!({"app":"google-gmail-drafts","binding":"bound","email":"me@example.org"});
++        let slack = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","history":true,"send":true});
++        let email = json!({"draft_id":"d1","to":"to@example.org","subject":"Hello","body":"Hello"});
++        for (action, grant, fields, plans) in [
++            (
++                "read_draft",
++                &gmail,
++                json!({"draft_id":"d1"}),
++                [allow, ContinuePrivately, Unavailable],
++            ),
++            (
++                "create_draft",
++                &gmail,
++                json!({"to":"to@example.org","subject":"Hello","body":"Hello"}),
++                [allow, allow, allow],
++            ),
++            (
++                "replace_draft",
++                &gmail,
++                email.clone(),
++                [allow, allow, allow],
++            ),
++            ("send_email", &gmail, email, [send, send, send]),
++            (
++                "slack_send",
++                &slack,
++                json!({"channel_name":"release","text":"Hello"}),
++                [send, send, send],
++            ),
++            (
++                "slack_history",
++                &slack,
++                json!({"channel_name":"release","question":"What is new?"}),
++                [ReadPass, ContinuePrivately, Unavailable],
++            ),
++        ] {
++            let mut input = fields;
++            input["action"] = json!(action);
++            let parsed: Action = serde_json::from_value(input).unwrap();
++            let request = Operation::propose(grant, parsed.clone()).unwrap();
++            let approved = Operation::resolve(&request.value().to_string(), "bound").unwrap();
++            for (thread, expected) in [
++                ("api:client:p:one", plans[0]),
++                ("api:client:s:two", plans[1]),
++                ("slack:T1:C1:1.1", plans[2]),
++                ("slack:T1:D1:1.1", plans[2]),
++                ("api:client:case:one", plans[2]),
++                ("wf:daily", plans[2]),
++                ("unknown", plans[2]),
++            ] {
++                let chat = Chat::from_thread(thread);
++                assert_eq!(parsed.plan(chat), expected, "{action} in {thread}");
++                assert_eq!(approved.action.plan(chat), expected, "{action} in {thread}");
++            }
++        }
++    }
++
++    #[test]
++    fn a_receipt_says_only_what_a_write_did() {
++        let same = |result: Value| (result.clone(), Some(result));
++        let refused = |reason: &str| json!({"sent":false,"reason":reason});
++        let hidden = Some(refused("channel_unavailable"));
++        for (mut result, expected) in [
++            same(json!({"draft_id":"r-1"})),
++            same(json!({"sent":true,"message_id":"18c5e0"})),
++            same(json!({"sent":true,"ts":"123.456"})),
++            same(refused("external")),
++            same(refused("too_long")),
++            same(refused("unavailable")),
++            (refused("not_found"), hidden.clone()),
++            (refused("not_allowed"), hidden.clone()),
++            (refused("ambiguous"), hidden),
++            (refused("private text"), Some(refused("unavailable"))),
++            // Text in place of an ID, and results of no known write.
++            (json!({"draft_id":"private text"}), None),
++            (json!({"sent":true,"message_id":"private text"}), None),
++            (json!({"sent":true,"ts":"private text"}), None),
++            (json!({"sent":true}), None),
++            (json!({"sent":false}), None),
++            (json!({"read":true}), None),
++        ] {
++            for key in ["headers", "plain_text", "channel", "messages", "error"] {
++                result[key] = json!("private text");
++            }
++            assert_eq!(receipt(&result), expected, "{result}");
++            // The executor and then Brain apply it to the same result.
++            assert_eq!(expected.as_ref().and_then(receipt), expected);
++        }
++        assert_eq!(receipt(&json!("private text")), None);
+     }
+ 
+     #[test]
+@@ -936,4 +1148,48 @@ mod tests {
+             .is_none()
+         );
+     }
++
++    #[test]
++    fn action_required_decision_is_explicit() {
++        for (raw, expected) in [
++            (
++                json!({"action":"read_draft","draft_id":"id"}),
++                Some(RequiredDecision::Allow),
++            ),
++            (
++                json!({"action":"create_draft","to":"a","subject":"s","body":"b"}),
++                Some(RequiredDecision::Allow),
++            ),
++            (
++                json!({"action":"replace_draft","draft_id":"id","to":"a","subject":"s","body":"b"}),
++                Some(RequiredDecision::Allow),
++            ),
++            (
++                json!({"action":"send_email","to":"a","subject":"s","body":"b"}),
++                Some(RequiredDecision::Send),
++            ),
++            (
++                json!({"action":"slack_send","channel_name":"room","text":"body"}),
++                Some(RequiredDecision::Send),
++            ),
++            (
++                json!({"action":"slack_history","channel_name":"room","question":"what?"}),
++                None,
++            ),
++        ] {
++            let action: Action = serde_json::from_value(raw).unwrap();
++            assert_eq!(action.plan(Chat::Personal).decision(), expected);
++        }
++        assert_eq!(json!(RequiredDecision::Allow), "allow");
++        assert_eq!(json!(RequiredDecision::Send), "send");
++        assert_eq!(
++            serde_json::from_value::<RequiredDecision>(json!("allow")).unwrap(),
++            RequiredDecision::Allow
++        );
++        assert_eq!(
++            serde_json::from_value::<RequiredDecision>(json!("send")).unwrap(),
++            RequiredDecision::Send
++        );
++        assert!(serde_json::from_value::<RequiredDecision>(json!("decline")).is_err());
++    }
+ }
+diff --git a/crates/centaur-codemode-protocol/src/token.rs b/crates/centaur-codemode-protocol/src/token.rs
+index 3a100e4020b8ba73998d9b63e21763e8d480f16e..97770f686bbd64566b520aa57bfa303368ea84a6 100644
+--- a/crates/centaur-codemode-protocol/src/token.rs
++++ b/crates/centaur-codemode-protocol/src/token.rs
+@@ -12,6 +12,7 @@
+ use std::collections::BTreeSet;
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
++use crate::account::Chat;
+ use aws_lc_rs::{
+     encoding::AsDer,
+     signature::{Ed25519KeyPair, KeyPair},
+@@ -50,6 +51,21 @@ pub struct ToolPolicy {
+ }
+ 
+ impl ToolPolicy {
++    /// Whether `self` allows nothing that `ceiling` does not.
++    pub fn is_subset_of(&self, ceiling: &Self) -> bool {
++        match (&self.allowlist, &ceiling.allowlist) {
++            (Some(names), _) => names
++                .iter()
++                .all(|name| !self.allows(name) || ceiling.allows(name)),
++            (None, Some(_)) => false,
++            (None, None) => ceiling
++                .blocklist
++                .iter()
++                .flatten()
++                .all(|name| !self.allows(name)),
++        }
++    }
++
+     /// Read the same four settings from either the sandbox spec or the runner's environment.
+     pub fn from_env<S: AsRef<str>>(get: impl Fn(&str) -> Option<S>) -> Self {
+         fn names(raw: impl AsRef<str>) -> BTreeSet<String> {
+@@ -186,10 +202,10 @@ impl ApprovedCall {
+     }
+ }
+ 
+-/// Lets one turn read Slack history as `owner`, without an approval per read.
+-/// It names what it may read and has no execution_id or payload hash, so it is
+-/// neither a turn grant nor an approved call. The subject is unique because the
+-/// tenancy proxy caches a config by subject.
++/// Lets one personal native chat turn read Slack history as `owner`, without an
++/// approval per read. It names what it may read and has no execution_id or
++/// payload hash, so it is neither a turn grant nor an approved call. The
++/// subject is unique because the tenancy proxy caches a config by subject.
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct ReadPass {
+@@ -200,9 +216,6 @@ pub struct ReadPass {
+     pub owner: String,
+     pub binding: String,
+     read_only: SlackHistory,
+-    /// The one channel name it covers. `None` covers every eligible channel.
+-    #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub channel: Option<String>,
+     pub iat: i64,
+     pub exp: i64,
+ }
+@@ -344,19 +357,25 @@ impl TurnTokenSigner {
+             .map_err(|error| TokenError::Sign(error.to_string()))
+     }
+ 
+-    /// Mint a [`ReadPass`] that ends with the owner's sign-in at `until`, or
+-    /// after [`TTL_SECS`]. `id` must be new for every pass.
+-    #[allow(clippy::too_many_arguments)]
++    /// Mint a [`ReadPass`] for `owner`'s personal native chat that ends with
++    /// their sign-in at `until`, or after [`TTL_SECS`]. `id` must be new for
++    /// every pass.
+     pub fn sign_read_pass(
+         &self,
+         thread: &str,
+         owner: &str,
+         id: &str,
+         binding: &str,
+-        channel: Option<&str>,
+         until: i64,
+         now: i64,
+     ) -> Result<String, TokenError> {
++        if Chat::from_thread(thread) != Chat::Personal
++            || !is_principal(owner)
++            || id.is_empty()
++            || !digest(binding)
++        {
++            return Err(TokenError::Invalid("invalid read pass".into()));
++        }
+         let pass = ReadPass {
+             iss: ISSUER.into(),
+             aud: AUDIENCE.into(),
+@@ -365,14 +384,40 @@ impl TurnTokenSigner {
+             owner: owner.into(),
+             binding: binding.into(),
+             read_only: SlackHistory::SlackHistory,
+-            channel: channel.map(str::to_owned),
+             iat: now,
+-            exp: until.min(now + TTL_SECS),
++            exp: until.min(now.saturating_add(TTL_SECS)),
+         };
+         jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &pass, &self.key)
+             .map_err(|error| TokenError::Sign(error.to_string()))
+     }
+ 
++    /// Mint an unvalidated pre-cutover [`ReadPass`] shape (for example a shared
++    /// chat or single-channel pass) to test verification-time rejection.
++    #[cfg(any(test, feature = "testing"))]
++    #[allow(clippy::too_many_arguments)]
++    pub fn sign_legacy_read_pass(
++        &self,
++        thread: &str,
++        owner: &str,
++        id: &str,
++        binding: &str,
++        channel: Option<&str>,
++        until: i64,
++        now: i64,
++    ) -> Result<String, TokenError> {
++        // Keep the old wire fixture out of the production claim type.
++        let mut claims = serde_json::json!({
++            "iss":ISSUER,"aud":AUDIENCE,"sub":format!("slack-read:{id}"),
++            "thread_key":thread,"owner":owner,"binding":binding,
++            "read_only":SlackHistory::SlackHistory,"iat":now,"exp":until.min(now.saturating_add(TTL_SECS))
++        });
++        if let Some(name) = channel {
++            claims["channel"] = serde_json::json!(name);
++        }
++        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.key)
++            .map_err(|error| TokenError::Sign(error.to_string()))
++    }
++
+     /// Mint a short-lived bearer token authenticating one api-rs request to
+     /// `centaur-brain` for `thread_key`, valid from `now` (unix seconds) for
+     /// [`BRAIN_TTL_SECS`].
+@@ -462,6 +507,7 @@ impl TurnTokenVerifier {
+             .sub
+             .strip_prefix("slack-read:")
+             .is_none_or(str::is_empty)
++            || Chat::from_thread(&pass.thread_key) != Chat::Personal
+             || pass.exp > pass.iat.saturating_add(TTL_SECS)
+             || !account_scope(&pass.owner, pass.iat, pass.exp)
+             || !digest(&pass.binding)
+@@ -514,13 +560,17 @@ impl TurnTokenVerifier {
+     }
+ }
+ 
++fn is_principal(owner: &str) -> bool {
++    owner.strip_prefix("prn_").is_some_and(|id| !id.is_empty())
++}
++
+ /// The checks a call to a person's own account shares with a read pass.
+ fn account_scope(owner: &str, iat: i64, exp: i64) -> bool {
+     let now = SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+         .unwrap_or_default()
+         .as_secs() as i64;
+-    owner.starts_with("prn_") && iat <= now + LEEWAY_SECS as i64 && exp > now
++    is_principal(owner) && iat <= now + LEEWAY_SECS as i64 && exp > now
+ }
+ 
+ fn digest(value: &str) -> bool {
+@@ -817,43 +867,91 @@ mod tests {
+         let signer = TurnTokenSigner::from_pem(pem.as_bytes()).unwrap();
+         let verifier = signer.verifier_for(AUDIENCE);
+         let binding = "a".repeat(64);
+-        let sign = |owner: &str, channel, until, at| {
++        let personal = "api:acl_1:p:chat";
++        let sign = |owner: &str, until, at| {
+             signer
+-                .sign_read_pass("thread", owner, "one", &binding, channel, until, at)
++                .sign_read_pass(personal, owner, "one", &binding, until, at)
+                 .unwrap()
+         };
+         let hour = now() + TTL_SECS;
+-        let token = sign("prn_1", Some("partner-x"), i64::MAX, now());
++        let token = sign("prn_1", i64::MAX, now());
+         let pass = verifier.verify_read_pass(&token).unwrap();
+         assert_eq!(pass.exp - pass.iat, TTL_SECS);
+-        assert_eq!(pass.channel.as_deref(), Some("partner-x"));
+-        assert_eq!((&*pass.thread_key, &*pass.owner), ("thread", "prn_1"));
+-        let short = sign("prn_1", None, now() + 90, now());
++        assert_eq!((&*pass.thread_key, &*pass.owner), (personal, "prn_1"));
++        let short = sign("prn_1", now() + 90, now());
+         let short = verifier.verify_read_pass(&short).unwrap();
+-        assert!(short.exp <= now() + 90 && short.channel.is_none());
++        assert!(short.exp <= now() + 90);
++
++        for (thread, owner, id, bound) in [
++            ("api:acl_1:s:chat", "prn_1", "one", binding.as_str()),
++            (
++                "api:acl_1:case:chat:inq_1",
++                "prn_1",
++                "one",
++                binding.as_str(),
++            ),
++            ("slack:D123:1.2", "prn_1", "one", binding.as_str()),
++            ("slack:C123:1.2", "prn_1", "one", binding.as_str()),
++            ("wf:acl_1:p:chat", "prn_1", "one", binding.as_str()),
++            ("api::p:chat", "prn_1", "one", binding.as_str()),
++            ("api:acl_1:p:", "prn_1", "one", binding.as_str()),
++            ("thread", "prn_1", "one", binding.as_str()),
++            (personal, "someone", "one", binding.as_str()),
++            (personal, "prn_", "one", binding.as_str()),
++            (personal, "prn_1", "", binding.as_str()),
++            (personal, "prn_1", "one", "not-a-digest"),
++        ] {
++            assert!(
++                signer
++                    .sign_read_pass(thread, owner, id, bound, hour, now())
++                    .is_err(),
++                "{thread} {owner} {id}"
++            );
++        }
+ 
+         // Not a turn, a send permit, a hand lease or a request to the brain.
+         assert!(verifier.verify(&token).is_err());
+         assert!(verifier.verify_approval(&token).is_err());
+         assert!(signer.verifier_for(HANDS_AUDIENCE).verify(&token).is_err());
+-        assert!(verifier.verify_brain_request(&token, "thread").is_err());
++        assert!(verifier.verify_brain_request(&token, personal).is_err());
+         let hands = signer.verifier_for(HANDS_AUDIENCE);
+         assert!(hands.verify_read_pass(&token).is_err());
+         // And none of those is a read pass.
+         let approval = signer
+-            .sign_approval("thread", "prn_1", "one", &binding, &binding, now())
++            .sign_approval(personal, "prn_1", "one", &binding, &binding, now())
+             .unwrap();
+         let turn = signer.sign(&grant(), now()).unwrap().0;
+-        let brain = signer.sign_brain_request("thread", now()).unwrap().0;
++        let brain = signer.sign_brain_request(personal, now()).unwrap().0;
+         for other in [approval, turn, brain] {
+             assert!(verifier.verify_read_pass(&other).is_err());
+         }
+ 
++        let legacy = |thread, owner, id, bound, channel| {
++            signer
++                .sign_legacy_read_pass(thread, owner, id, bound, channel, hour, now())
++                .unwrap()
++        };
+         for bad in [
+-            sign("prn_1", None, now(), now()),
+-            sign("prn_1", None, i64::MAX, now() - TTL_SECS - 1),
+-            sign("prn_1", None, hour * 2, now() + LEEWAY_SECS as i64 + 1_000),
+-            sign("someone", None, hour, now()),
++            sign("prn_1", now(), now()),
++            sign("prn_1", i64::MAX, now() - TTL_SECS - 1),
++            sign("prn_1", hour * 2, now() + LEEWAY_SECS as i64 + 1_000),
++            legacy("api:acl_1:s:chat", "prn_1", "one", &binding, None),
++            legacy(
++                "api:acl_1:s:chat",
++                "prn_1",
++                "one",
++                &binding,
++                Some("partner-x"),
++            ),
++            legacy(personal, "prn_1", "one", &binding, Some("partner-x")),
++            legacy(personal, "prn_1", "one", &binding, Some("")),
++            legacy("api:acl_1:case:chat:inq_1", "prn_1", "one", &binding, None),
++            legacy("slack:D123:1.2", "prn_1", "one", &binding, None),
++            legacy("thread", "prn_1", "one", &binding, None),
++            legacy(personal, "someone", "one", &binding, None),
++            legacy(personal, "prn_", "one", &binding, None),
++            legacy(personal, "prn_1", "", &binding, None),
++            legacy(personal, "prn_1", "one", "short", None),
+         ] {
+             assert!(verifier.verify_read_pass(&bad).is_err());
+         }
+diff --git a/crates/centaur-codemode/src/executor/account.rs b/crates/centaur-codemode/src/executor/account.rs
+index 6e0b3e4f52d6917f97042df02a5a4f0a798b93e2..b3a17eefd9a70246d4d882f2150402e74903d01b 100644
+--- a/crates/centaur-codemode/src/executor/account.rs
++++ b/crates/centaur-codemode/src/executor/account.rs
+@@ -13,7 +13,7 @@ use base64::{
+     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+ };
+ use centaur_codemode_protocol::{
+-    account::Operation,
++    account::{Action, Chat, Operation, Plan, Resolved},
+     token::{ApprovedCall, ReadPass, bearer},
+ };
+ use reqwest::{Client, RequestBuilder};
+@@ -21,25 +21,26 @@ use serde_json::{Value, json};
+ use sha2::{Digest, Sha256};
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+-fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
++fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Resolved> {
+     let mut digest = Sha256::new();
+     digest.update(claims.id().as_bytes());
+     digest.update(raw.as_bytes());
+     if hex::encode(digest.finalize()) != claims.payload_hash {
+         return None;
+     }
+-    Operation::resolve(raw, &claims.binding).filter(|op| !op.reads_slack())
++    // An approval alone never brings private content into another chat.
++    Operation::resolve(raw, &claims.binding).filter(|op| {
++        op.action
++            .plan(Chat::from_thread(&claims.thread_key))
++            .decision()
++            .is_some()
++    })
+ }
+ 
+-/// A pass reads Slack history as its owner, and only its own channel if it names one.
+-fn readable(pass: &ReadPass, raw: &str) -> Option<Operation> {
+-    Operation::resolve(raw, &pass.binding).filter(|op| {
+-        op.reads_slack()
+-            && pass
+-                .channel
+-                .as_ref()
+-                .is_none_or(|name| op.value()["channel_name"] == *name)
+-    })
++/// The verifier only accepts passes for personal chats. A pass cannot authorize a write.
++fn readable(pass: &ReadPass, raw: &str) -> Option<Resolved> {
++    Operation::resolve(raw, &pass.binding)
++        .filter(|op| op.action.plan(Chat::from_thread(&pass.thread_key)) == Plan::ReadPass)
+ }
+ 
+ pub(super) async fn execute(State(state): State<AppState>, request: Request) -> Response {
+@@ -80,12 +81,24 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) ->
+     let Ok(client) = state.engine.approved_client(&state.proxy_url, auth) else {
+         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+     };
+-    match invoke(&client, operation.value()).await {
++    let thread = approval
++        .map(|claims| claims.thread_key)
++        .or(pass.map(|pass| pass.thread_key));
++    let result = invoke(&client, &operation.action, operation.value()).await;
++    match thread
++        .zip(result)
++        .and_then(|(thread, result)| reply(&thread, result))
++    {
+         Some(result) => Json(result).into_response(),
+         None => StatusCode::BAD_GATEWAY.into_response(),
+     }
+ }
+ 
++/// A personal chat gets the whole result. Every other chat gets a receipt.
++fn reply(thread: &str, result: Value) -> Option<Value> {
++    Chat::from_thread(thread).result(result)
++}
++
+ async fn read(request: RequestBuilder) -> Option<Value> {
+     read_response(request.send().await.ok()?).await
+ }
+@@ -183,24 +196,30 @@ fn slack_url(op: &Value, api: &str) -> Option<reqwest::Url> {
+     Some(url)
+ }
+ 
+-async fn invoke(client: &Client, op: &Value) -> Option<Value> {
+-    let url = op["url"].as_str()?;
+-    if op["display"]["service"] == "Gmail" {
+-        let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
+-        let reading = method == reqwest::Method::GET;
+-        let request = client.request(method, url);
+-        let result = read(if reading {
+-            request
+-        } else {
+-            request.json(&op["payload"])
+-        })
+-        .await?;
+-        if url.ends_with("/send") {
+-            return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
++async fn invoke(client: &Client, action: &Action, op: &Value) -> Option<Value> {
++    let api = "https://slack.com/api/";
++    match action {
++        Action::SlackSend { .. } => slack_send(client, op, api).await,
++        Action::SlackHistory { .. } => Some(slack_history(client, op, api).await),
++        Action::ReadDraft { .. }
++        | Action::CreateDraft { .. }
++        | Action::ReplaceDraft { .. }
++        | Action::SendEmail { .. } => {
++            let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
++            let request = client.request(method, op["url"].as_str()?);
++            let reading = matches!(action, Action::ReadDraft { .. });
++            let result = read(if reading {
++                request
++            } else {
++                request.json(&op["payload"])
++            })
++            .await?;
++            if matches!(action, Action::SendEmail { .. }) {
++                return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
++            }
++            draft_summary(&result, reading)
+         }
+-        return draft_summary(&result, reading);
+     }
+-    slack_call(client, op, "https://slack.com/api/").await
+ }
+ 
+ /// Find the named channel with the owner's own access. An error is the reason
+@@ -353,14 +372,6 @@ async fn slack_history(client: &Client, op: &Value, api: &str) -> Value {
+     json!({"read":true,"channel":channel_summary(&channel),"messages":messages,"complete":complete,"before":before})
+ }
+ 
+-async fn slack_call(client: &Client, op: &Value, api: &str) -> Option<Value> {
+-    if op["method"] == "POST" {
+-        slack_send(client, op, api).await
+-    } else {
+-        Some(slack_history(client, op, api).await)
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -464,7 +475,7 @@ mod tests {
+         let local = format!("http://{}/", listener.local_addr().unwrap());
+         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+         let client = Client::builder().no_proxy().build().unwrap();
+-        let result = slack_call(&client, op.value(), &local).await;
++        let result = slack_send(&client, op.value(), &local).await;
+         task.abort();
+         let (lookups, posts) = (lookups.lock().unwrap(), posts.lock().unwrap());
+         (result, lookups.clone(), posts.clone())
+@@ -636,6 +647,119 @@ mod tests {
+         assert_eq!(posts.len(), 1);
+     }
+ 
++    /// One chat of each kind. Only the first is personal.
++    const CHATS: [&str; 6] = [
++        "api:acl_test:p:mine",
++        "api:acl_test:s:room",
++        "api:acl_test:case:case1:inq_1",
++        "slack:T1:C1:1.1",
++        "slack:T1:D1:1.1",
++        "unknown",
++    ];
++
++    #[tokio::test]
++    async fn only_a_personal_chat_learns_why_a_channel_is_unavailable() {
++        let mut private = channel(false);
++        private["is_private"] = json!(true);
++        let mut second = channel(false);
++        second["id"] = json!("C9");
++        for (channels, reason) in [
++            (vec![], "not_found"),
++            (vec![private], "not_allowed"),
++            (vec![channel(false), second], "ambiguous"),
++        ] {
++            let page = json!({"ok":true,"channels":channels});
++            let op = send(None, false);
++            let (result, _, posts) = deliver(&op, Value::Null, vec![page], receipt()).await;
++            assert!(posts.is_empty(), "{reason}");
++            for chat in CHATS {
++                let told = if chat == CHATS[0] {
++                    reason
++                } else {
++                    "channel_unavailable"
++                };
++                let result = result.clone().and_then(|result| reply(chat, result));
++                assert_eq!(result, refusal(told), "{chat}");
++            }
++        }
++    }
++
++    /// Answer one Gmail call from a fake mailbox, and return its result with
++    /// every request it made.
++    async fn gmail(
++        action: &Value,
++        status: StatusCode,
++        answer: &Value,
++    ) -> (Option<Value>, Vec<String>) {
++        use std::sync::{Arc, Mutex};
++        let calls = Arc::new(Mutex::new(Vec::new()));
++        let (seen, answer) = (calls.clone(), answer.clone());
++        let app = axum::Router::new().fallback(move |request: Request| async move {
++            let call = format!("{} {}", request.method(), request.uri().path());
++            seen.lock().unwrap().push(call);
++            (status, Json(answer))
++        });
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let local = format!("http://{}", listener.local_addr().unwrap());
++        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++        let action: Action = serde_json::from_value(action.clone()).unwrap();
++        let op = Operation::gmail("me@example.org", action.clone()).unwrap();
++        let mut op = op.value().clone();
++        let url = op["url"].as_str().unwrap();
++        let url = url.replace("https://gmail.mtls.googleapis.com", &local);
++        op["url"] = json!(url);
++        let client = Client::builder().no_proxy().build().unwrap();
++        let result = invoke(&client, &action, &op).await;
++        task.abort();
++        let calls = calls.lock().unwrap().clone();
++        (result, calls)
++    }
++
++    #[tokio::test]
++    async fn only_a_personal_chat_gets_private_text_from_gmail() {
++        let saved = json!({"id":"r-1","snippet":"private text","message":{"payload":{
++            "headers":[{"name":"Bcc","value":"hidden@example.org"}],
++            "mimeType":"text/plain","body":{"data":URL_SAFE_NO_PAD.encode("private text")}}}});
++        let failed = json!({"error":{"message":"private text"}});
++        let draft = json!({"draft_id":"r-1"});
++        let sent = json!({"sent":true,"message_id":"r-1"});
++        let whole = json!({"draft_id":"r-1","plain_text":"private text",
++            "headers":[{"name":"bcc","value":"hidden@example.org"}]});
++        let new = json!({"to":"to@example.org","subject":"Hello","body":"Hello"});
++        for (action, id, call, personal, others) in [
++            ("read_draft", true, "GET drafts/one", &whole, &draft),
++            ("create_draft", false, "POST drafts", &draft, &draft),
++            ("replace_draft", true, "PUT drafts/one", &draft, &draft),
++            ("send_email", false, "POST messages/send", &sent, &sent),
++            ("send_email", true, "POST drafts/send", &sent, &sent),
++        ] {
++            let mut input = if action == "read_draft" {
++                json!({})
++            } else {
++                new.clone()
++            };
++            input["action"] = json!(action);
++            if id {
++                input["draft_id"] = json!("one");
++            }
++            for (status, answer) in [
++                (StatusCode::OK, &saved),
++                (StatusCode::OK, &failed),
++                (StatusCode::FORBIDDEN, &failed),
++            ] {
++                let (result, calls) = gmail(&input, status, answer).await;
++                // A write never reads the draft first.
++                assert_eq!(calls, [call.replace(' ', " /gmail/v1/users/me/")]);
++                for chat in CHATS {
++                    let shown = if chat == CHATS[0] { personal } else { others };
++                    let expected = (*answer == saved).then(|| shown.clone());
++                    let result = result.clone().and_then(|result| reply(chat, result));
++                    assert_eq!(result, expected, "{action} in {chat}");
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn an_approval_covers_only_its_own_channel() {
+         let grant = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","send":true});
+@@ -720,7 +844,7 @@ mod tests {
+         let local = format!("http://{}/", listener.local_addr().unwrap());
+         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+         let client = Client::builder().no_proxy().build().unwrap();
+-        let result = slack_call(&client, op.value(), &local).await.unwrap();
++        let result = slack_history(&client, op.value(), &local).await;
+         task.abort();
+         let queries = queries.lock().unwrap().clone();
+         (result, queries)
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index 8ae03a31751a31a0d259502b064749ccb9038e2f..629f4c5cbf348b559b896414fb44b27483af0be9 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -999,6 +999,67 @@ async fn approved_call_uses_only_its_own_operation_and_proxy_ticket() {
+     assert!(seen[0].2 == format!("Bearer {ticket}"));
+ }
+ 
++#[tokio::test]
++async fn an_approved_draft_read_runs_only_in_a_personal_chat() {
++    use centaur_codemode_protocol::{ACCOUNT_CALL_PATH, account::Operation};
++    use sha2::{Digest, Sha256};
++    let fx = executor().await;
++    let binding = "a".repeat(64);
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap()
++        .as_secs() as i64;
++    let gmail = json!({"app":"google-gmail-drafts","binding":binding,"email":"user@example.test"});
++    let slack = json!({"app":"slack","binding":binding,"team":"T1","member":"U1","send":true});
++    // The owner approved each of these calls in this chat.
++    let run = async |thread: &str, grant: &Value, action: Value| {
++        let op = Operation::propose(grant, serde_json::from_value(action).unwrap()).unwrap();
++        let raw = op.value().to_string();
++        let hash = hex::encode(Sha256::digest(format!("id_1{raw}")));
++        let permit = fx
++            .signer
++            .sign_approval(thread, "prn_1", "id_1", &binding, &hash, now)
++            .unwrap();
++        fx.post(ACCOUNT_CALL_PATH, Some(&permit), json!(raw)).await
++    };
++    let others = [
++        "api:acl_test:s:room",
++        "api:acl_test:case:case1:inq_1",
++        "slack:T1:C1:1.1",
++        "slack:T1:D1:1.1",
++        "unknown",
++    ];
++    let read = json!({"action":"read_draft","draft_id":"one"});
++    for thread in others {
++        let (status, error) = run(thread, &gmail, read.clone()).await;
++        assert_eq!((status, error), (403, Value::Null), "{thread}");
++    }
++    assert!(fx.seen().is_empty());
++    // The fixture rejects CONNECT. No live Google or Slack traffic is possible.
++    assert_eq!(run("api:acl_test:p:mine", &gmail, read).await.0, 502);
++    assert_eq!(fx.seen().len(), 1);
++    for thread in others {
++        for action in [
++            json!({"action":"create_draft","to":"a@example.test","subject":"Hi","body":"Hi"}),
++            json!({"action":"replace_draft","draft_id":"one","to":"a@example.test","subject":"Hi","body":"Hi"}),
++            json!({"action":"send_email","to":"a@example.test","subject":"Hi","body":"Hi"}),
++        ] {
++            let before = fx.seen().len();
++            assert_eq!(run(thread, &gmail, action).await.0, 502, "{thread}");
++            let seen = fx.seen();
++            assert_eq!(seen.len(), before + 1, "{thread}");
++            assert_eq!(seen[before].1, "gmail.mtls.googleapis.com:443");
++        }
++        let post = json!({"action":"slack_send","channel_name":"partner-x","text":"Hello"});
++        assert_eq!(
++            run(thread, &slack, post).await,
++            (200, json!({"sent":false,"reason":"unavailable"})),
++            "{thread}"
++        );
++        assert_eq!(fx.seen().last().unwrap().1, "slack.com:443");
++    }
++}
++
+ #[tokio::test]
+ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
+     use centaur_codemode_protocol::{ACCOUNT_CALL_PATH, account::Operation};
+@@ -1023,12 +1084,18 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
+             json!({"action":"slack_history","channel_name":channel,"question":"What is new?"}),
+         )
+     };
+-    let pass = |binding: &str, channel: Option<&str>| {
++    let mine = "api:acl_test:p:mine";
++    let pass = |binding: &str| {
+         fx.signer
+-            .sign_read_pass("thread", "prn_1", "one", binding, channel, now + 600, now)
++            .sign_read_pass(mine, "prn_1", "one", binding, now + 600, now)
+             .unwrap()
+     };
+-    let (any, one) = (pass(&binding, None), pass(&binding, Some("partner-x")));
++    let legacy = |thread: &str, channel: Option<&str>| {
++        fx.signer
++            .sign_legacy_read_pass(thread, "prn_1", "one", &binding, channel, now + 600, now)
++            .unwrap()
++    };
++    let any = pass(&binding);
+     // It is no turn token.
+     assert_eq!(
+         fx.post("/v1/exec", Some(&any), json!({"code":"return 1;"}))
+@@ -1037,6 +1104,33 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
+         401
+     );
+     let history = read("partner-x");
++    // Pre-cutover shared, non-app, and channel-scoped passes fail token verification.
++    for (thread, channel) in [
++        ("api:acl_test:s:room", Some("partner-x")),
++        ("api:acl_test:s:room", None),
++        (mine, Some("partner-x")),
++        ("api:acl_test:case:case1", Some("partner-x")),
++        ("slack:T1:C1:123", Some("partner-x")),
++        ("slack:D123:1.2", None),
++        ("unknown", Some("partner-x")),
++    ] {
++        if thread != mine {
++            assert!(
++                fx.signer
++                    .sign_read_pass(thread, "prn_1", "one", &binding, now + 600, now)
++                    .is_err()
++            );
++        }
++        let old = legacy(thread, channel);
++        assert_eq!(
++            fx.post(ACCOUNT_CALL_PATH, Some(&old), json!(history))
++                .await
++                .0,
++            401,
++            "{thread} {channel:?}"
++        );
++    }
++    assert!(fx.seen().is_empty());
+     let hash = hex::encode(Sha256::digest(format!("id_1{history}")));
+     let approval = fx
+         .signer
+@@ -1070,8 +1164,7 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
+                 json!({"action":"slack_history","channel_name":"partner-x","question":"What is new?"}),
+             ),
+         ),
+-        (&pass(&"b".repeat(64), None), history.clone()),
+-        (&one, read("partner-y")),
++        (&pass(&"b".repeat(64)), history.clone()),
+         // An approval never reads history, so only a choice can start a read.
+         (&approval, history.clone()),
+     ] {
+@@ -1080,9 +1173,9 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
+     }
+     assert!(fx.seen().is_empty());
+     // The fixture rejects CONNECT. No live Slack traffic is possible.
+-    for (token, channel) in [(&any, "partner-y"), (&one, "partner-x")] {
++    for channel in ["partner-y", "partner-x"] {
+         let (status, result) = fx
+-            .post(ACCOUNT_CALL_PATH, Some(token), json!(read(channel)))
++            .post(ACCOUNT_CALL_PATH, Some(&any), json!(read(channel)))
+             .await;
+         assert_eq!(status, 200);
+         assert_eq!(result, json!({"read":false,"reason":"unavailable"}));
+@@ -1092,7 +1185,7 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
+             (method.as_str(), host.as_str()),
+             ("CONNECT", "slack.com:443")
+         );
+-        assert!(*auth == format!("Bearer {token}"));
++        assert!(*auth == format!("Bearer {any}"));
+     }
+ }
+ 
+diff --git a/crates/centaur-proxy-sync/src/integration_tests.rs b/crates/centaur-proxy-sync/src/integration_tests.rs
+index 6c729d7a6901895b79e9861f7dd437e9853fdd3b..0e449ff7e50850e421da57a46a03ac8e27906f1a 100644
+--- a/crates/centaur-proxy-sync/src/integration_tests.rs
++++ b/crates/centaur-proxy-sync/src/integration_tests.rs
+@@ -1236,7 +1236,6 @@ async fn approved_account_rechecks_only_the_chosen_credential() {
+             &centaur_console_db::oid("prn", actor),
+             "one",
+             grants[0]["binding"].as_str().unwrap(),
+-            None,
+             i64::MAX,
+             now(),
+         )
+@@ -1346,21 +1345,27 @@ async fn a_read_pass_only_reaches_slack_history() {
+     let owner = centaur_console_db::oid("prn", actor);
+     let pass = |binding: &str| {
+         f.turn_signer
+-            .sign_read_pass(
+-                "api:acl:p:chat",
+-                &owner,
+-                "one",
+-                binding,
+-                None,
+-                i64::MAX,
+-                now(),
+-            )
++            .sign_read_pass("api:acl:p:chat", &owner, "one", binding, i64::MAX, now())
+             .unwrap()
+     };
+     let fetch = async |token: &str| {
+         f.codemode(Some(CODEMODE_SYNC_TOKEN), Some(token), json!({}))
+             .await
+     };
++    for (thread, channel) in [
++        ("api:acl:s:chat", None),
++        ("api:acl:s:chat", Some("partner-x")),
++        ("api:acl:p:chat", Some("partner-x")),
++        ("slack:D123:1.2", None),
++    ] {
++        let legacy = f
++            .turn_signer
++            .sign_legacy_read_pass(thread, &owner, "old", binding, channel, i64::MAX, now())
++            .unwrap();
++        let (status, response) = fetch(&legacy).await;
++        assert_eq!(status, StatusCode::FORBIDDEN, "{thread} {channel:?}");
++        assert!(response.get("secrets").is_none());
++    }
+     let (status, body) = fetch(&pass(binding)).await;
+     assert_eq!(status, StatusCode::OK, "{body}");
+     assert_eq!(body["secrets"].as_array().unwrap().len(), 1);
+diff --git a/crates/centaur-session-core/src/lib.rs b/crates/centaur-session-core/src/lib.rs
+index a8a74089da752ba04a5a2dbacea26f766aa3a763..3b8bcf9404c523ab12827351394e0faa476f05cd 100644
+--- a/crates/centaur-session-core/src/lib.rs
++++ b/crates/centaur-session-core/src/lib.rs
+@@ -400,6 +400,16 @@ impl ThreadKey {
+         }
+     }
+ 
++    /// Interactive rooms share a model context. Case and workflow sessions
++    /// have their own access rules, so they are not implied by !is_private().
++    pub fn is_shared_room(&self) -> bool {
++        self.app_chat() == Some(AppChat::Shared)
++            || matches!(
++                self.chat_destination(),
++                Some(ChatDestination::Slack { channel_id, .. }) if !channel_id.starts_with('D')
++            )
++    }
++
+     /// Whether one person has this chat to themselves: a Slack 1:1 direct
+     /// message or a personal app chat. It says who is in the room and grants
+     /// nothing.
+@@ -568,6 +578,15 @@ pub struct SessionMessageInput {
+     pub metadata: Value,
+ }
+ 
++/// A previously accepted input. Both IDs come from the submission, even if
++/// a different execution is running now. This does not assert a model read.
++#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
++pub struct SteerReceipt {
++    pub message_id: String,
++    pub target: String,
++    pub started_by_api_client: bool,
++}
++
+ /// Ingress identity for turns without a provisioned requester. Keep the two
+ /// namespaces disjoint and require the complete Slack identity.
+ #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+@@ -968,6 +987,29 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn shared_rooms_cover_native_and_slack_conversation_keys() {
++        for (key, shared) in [
++            ("C123:1.2", true),
++            ("G123:1.2", true),
++            ("slack:T1:C123:1.2", true),
++            ("slack:bot:ea:G123:1.2", true),
++            ("slack:bot:ea:T1:C123:1.2", true),
++            ("api:acl_1:s:one", true),
++            ("api:acl_1:p:one", false),
++            ("api:acl_1:case:one:inq_1", false),
++            ("slack:D123:1.2", false),
++            ("slack:bot:ea:T1:D123:1.2", false),
++            ("wf:acl_1:s:one", false),
++        ] {
++            assert_eq!(
++                ThreadKey::parse(key).unwrap().is_shared_room(),
++                shared,
++                "{key}"
++            );
++        }
++    }
++
+     #[test]
+     fn chat_destination_renders_a_platform_context_line() {
+         let slack_channel = ThreadKey::parse("slack:C123:123.456")

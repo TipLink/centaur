@@ -46,8 +46,8 @@ pub struct Projector {
     active_turn: Option<String>,
     subagent_turns: HashMap<u64, Subagent>,
     pending_steers: HashMap<String, Value>,
-    /// What to tell Slack about a message once the running turn reads it.
-    pending_notes: HashMap<String, Value>,
+    /// Report each steer read once, with a note only for cross-client messages.
+    pending_deliveries: HashMap<String, Option<Value>>,
     open_user_inputs: HashMap<String, Vec<String>>,
     resolved_user_inputs: HashSet<String>,
 }
@@ -254,7 +254,7 @@ impl Projector {
             active_turn: None,
             subagent_turns: HashMap::new(),
             pending_steers: HashMap::new(),
-            pending_notes: HashMap::new(),
+            pending_deliveries: HashMap::new(),
             open_user_inputs: HashMap::new(),
             resolved_user_inputs: HashSet::new(),
         }
@@ -303,10 +303,10 @@ impl Projector {
                     if entry.body["await_steer"] == true {
                         self.pending_steers
                             .insert(request_id.to_owned(), Value::Object(payload));
-                        if let Some(note) = entry.body.get("magnify_note") {
-                            self.pending_notes
-                                .insert(request_id.to_owned(), note.clone());
-                        }
+                        self.pending_deliveries.insert(
+                            request_id.to_owned(),
+                            entry.body.get("magnify_note").cloned(),
+                        );
                     } else {
                         out.push(
                             "session.user_message",
@@ -326,8 +326,12 @@ impl Projector {
             Some(crate::account_calls::EVENT) => {
                 if let Some(running) = self.turns.get_mut(request_id) {
                     running.pending_account_call = entry.body["payload"]["pending"] == true;
-                    // Only signal a refresh. Private fields never belong in the room stream.
-                    out.push(crate::account_calls::EVENT, "{}".to_string(), false);
+                    // Project state, never the private card or its owner.
+                    out.push(
+                        crate::account_calls::EVENT,
+                        json!({"pending": running.pending_account_call}).to_string(),
+                        false,
+                    );
                 }
             }
             Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
@@ -406,7 +410,7 @@ impl Projector {
             Turn::start(&self.session_id, request_id, !self.thread_announced, at_ms);
         self.thread_announced = true;
         // A message that runs on its own joined nothing.
-        self.pending_notes.remove(request_id);
+        self.pending_deliveries.remove(request_id);
         out.lines(opening);
         self.active_turn = Some(request_id.to_owned());
         self.turns.insert(
@@ -445,19 +449,17 @@ impl Projector {
         // An accepted message can still miss the turn. This one was read.
         if kind == "run.steered"
             && let Some(steer_id) = payload["message_id"].as_str()
-            && let Some(note) = self.pending_notes.remove(steer_id)
+            && let Some(note) = self.pending_deliveries.remove(steer_id)
         {
-            out.push(
-                "session.steering_delivered",
-                json!({
-                    "execution_id": request_id,
-                    "thread_key": self.thread_key,
-                    "steer_id": steer_id,
-                    "magnify_note": note,
-                })
-                .to_string(),
-                false,
-            );
+            let mut delivery = json!({
+                "execution_id": request_id,
+                "thread_key": self.thread_key,
+                "steer_id": steer_id,
+            });
+            if let Some(note) = note {
+                delivery["magnify_note"] = note;
+            }
+            out.push("session.steering_delivered", delivery.to_string(), false);
         }
         if !running.first_token
             && kind == "assistant.delta"
@@ -518,7 +520,11 @@ impl Projector {
             // Interrupting a paused tool drops its future before it can emit
             // the second invalidation. Let viewers fetch the terminal status.
             if running.pending_account_call {
-                out.push(crate::account_calls::EVENT, "{}".to_string(), false);
+                out.push(
+                    crate::account_calls::EVENT,
+                    json!({"pending": false}).to_string(),
+                    false,
+                );
             }
             for id in running.open_agents.keys().cloned().collect::<Vec<_>>() {
                 let mut node = running.open_agents[&id].clone();
@@ -651,13 +657,13 @@ mod tests {
     fn account_approval_refresh_never_projects_private_details() {
         let mut projector = Projector::new("session", "thread");
         let private = json!({"type":crate::account_calls::EVENT,
-            "payload":{"request":"private","payload_hash":"private"}});
+            "payload":{"pending":true,"request":"private","payload_hash":"private"}});
         assert!(projector.project(&entry(1, "turn", 0, &private)).is_empty());
         projector.project(&entry(2, "turn", 1, &json!({"type":"running"})));
         let events = projector.project(&entry(3, "turn", 2, &private));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, crate::account_calls::EVENT);
-        assert_eq!(events[0].data, "{}");
+        assert_eq!(events[0].data, json!({"pending":true}).to_string());
         assert!(!events[0].terminal);
     }
 
@@ -681,7 +687,7 @@ mod tests {
                 if !settled {
                     let refresh = refreshes.next().expect("pending decision must close");
                     assert!(!refresh.terminal);
-                    assert_eq!(refresh.data, "{}");
+                    assert_eq!(refresh.data, json!({"pending":false}).to_string());
                 }
                 assert!(refreshes.next().is_none());
             }
@@ -717,6 +723,25 @@ mod tests {
             );
             assert!(projector.project(&entry(6, "b", 300, &moved)).is_empty());
         }
+    }
+
+    #[test]
+    fn slack_steer_delivery_does_not_require_a_magnify_note() {
+        let mut projector = Projector::new("session", "thread");
+        let input =
+            json!({"type":"session.user_message","await_steer":true,"payload":{"text":"hello"}});
+        let read = agent("run.steered", json!({"steer_index":1,"message_id":"b"}));
+        projector.project(&entry(1, "a", 0, &json!({"type":"running"})));
+        projector.project(&entry(2, "b", 1, &input));
+        let delivered: Vec<_> = (3..=4)
+            .flat_map(|seq| projector.project(&entry(seq, "a", seq, &read)))
+            .filter(|event| event.event_type == "session.steering_delivered")
+            .collect();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&delivered[0].data).unwrap(),
+            json!({"execution_id":"a","thread_key":"thread","steer_id":"b"})
+        );
     }
 
     #[test]

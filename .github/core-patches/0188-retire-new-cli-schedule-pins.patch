@@ -1,0 +1,376 @@
+diff --git a/.agents/skills/scheduled-tasks/SKILL.md b/.agents/skills/scheduled-tasks/SKILL.md
+index f4f550e6ca04c19905007f4d1449962d15b54349..a7dfadade05784b2370fc2b0d422e45b8450e508 100644
+--- a/.agents/skills/scheduled-tasks/SKILL.md
++++ b/.agents/skills/scheduled-tasks/SKILL.md
+@@ -19,7 +19,9 @@ await cc.run_scheduled_task({ task_id });                     // queue an immedi
+ 
+ Only `name` and `prompt` are required to create a task; omitted fields on update are kept.
+ 
+-Omit `harness`, `model`, and `reasoning` unless the user names them; each run then uses the deployment defaults. Pass `harness` (`codex`, `amp`, `claudecode`, `nanocode`, `hermes`, `pi`, `omp`) only when the user asks for a specific harness. Pass `model` only when the user gives an exact model ID: tasks run on the task's harness (or the deployment default when unset), not this session's, and a model that harness does not serve makes every run fail without posting. Pass `reasoning` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`) only when the user names a level (Amp and Nanocode ignore it); asking the task to think hard does not select one. Pass `""` to `update_scheduled_task` to go back to the default.
++Omit `harness` for automatic routing. The scheduler uses Nanocode where the workflow and destination are approved. Elsewhere it keeps the existing workflow route. Only pin `nanocode` when the user requests it for an approved destination. On an edit, omit `harness` to preserve an existing CLI pin. Once cleared or replaced, that pin cannot be restored.
++
++Set `model` only for an exact model ID the selected harness serves. An unsupported model fails the run without a post. Set `reasoning` only for an explicit level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`). Pass `""` to `update_scheduled_task` to clear an override.
+ 
+ ## Ownership and delivery
+ 
+diff --git a/connectors/centaur_console/index.ts b/connectors/centaur_console/index.ts
+index 3426a8e3fa0618496030b108fafa5e3004db7101..7e98a9d08582e575f17e7cb2b44e986ba95c492d 100644
+--- a/connectors/centaur_console/index.ts
++++ b/connectors/centaur_console/index.ts
+@@ -435,9 +435,9 @@ export async function scheduled_task(
+  * task for the person who sent the current message instead of the channel: it runs with their
+  * permissions and always delivers to their DM (any other `delivery_channel` is refused). It cannot
+  * target anyone else, and such tasks are listed and managed from that person's DM, not the channel.
+- * Set `harness` (codex, amp, claudecode, nanocode, hermes, pi, omp), `model` (an exact model ID
+- * the selected harness serves), or `reasoning` (none, minimal, low, medium, high, xhigh, max,
+- * ultra) only when the user names them; omitted, each run uses the deployment defaults.
++ * Omit `harness` for automatic routing. Only `nanocode` can be pinned on a new task, and it
++ * requires an approved destination. Set `model` (an exact model ID) or `reasoning` (none,
++ * minimal, low, medium, high, xhigh, max, ultra) only when the user names them.
+  */
+ export async function create_scheduled_task(
+   args: {
+@@ -483,7 +483,8 @@ export async function create_scheduled_task(
+  * `cron_expression: ""` or `run_at: ""` to clear a schedule and leave a manual task; setting
+  * `run_at` on a recurring task switches it to a one-shot task, and setting `cron_expression` on a
+  * one-shot task switches it to recurring. Pass `harness: ""`, `model: ""`, or `reasoning: ""` to
+- * go back to the deployment default. Channel tasks always keep delivering to their channel.
++ * go back to the default. Omit `harness` to keep a legacy choice. After clearing or replacing
++ * it, only `nanocode` can be pinned. Channel tasks always keep delivering to their channel.
+  */
+ export async function update_scheduled_task(
+   args: {
+diff --git a/crates/centaur-console-db/src/areas/automation.rs b/crates/centaur-console-db/src/areas/automation.rs
+index bb98d0405c340acb5624770b6677e5a218fe30ed..a193c1ac90d94b56794f5f7ac69267a2a1e21078 100644
+--- a/crates/centaur-console-db/src/areas/automation.rs
++++ b/crates/centaur-console-db/src/areas/automation.rs
+@@ -1413,7 +1413,7 @@ async fn save_task(
+         &mut tx,
+         owner,
+         &candidate,
+-        existing.as_ref().map(|task| task.id),
++        existing.as_ref(),
+         invalid_run_at,
+         run_at_changed,
+         now_primitive,
+@@ -1537,9 +1537,8 @@ async fn save_task(
+ ///
+ /// This is a merged view of the stored row and the submitted draft, because
+ /// Console validates the record it is about to write, not the request alone.
+-/// Every rule that only reads the record is a garde attribute; the two that
+-/// need the database (name uniqueness, destination availability) are in
+-/// [`validate`].
++/// Garde handles the field rules. [`validate`] checks the stored row and
++/// the database for transitions, name uniqueness and destination availability.
+ #[derive(Debug, garde::Validate)]
+ struct Candidate {
+     // A present name of at most 100 characters.
+@@ -1664,20 +1663,28 @@ mod task_rules {
+     }
+ }
+ 
+-/// The task validations: [`Candidate`]'s field rules, then the two that need the
+-/// database: a name another task of the same owner already holds, and a
+-/// destination the owner cannot deliver to.
++/// Check the merged record, transitions from its stored values, ownership
++/// of the name and delivery to the destination.
+ async fn validate(
+     tx: &mut Transaction<'static, Postgres>,
+     owner: TaskOwner,
+     candidate: &Candidate,
+-    exclude_id: Option<i64>,
++    existing: Option<&ScheduledTask>,
+     invalid_run_at: bool,
+     run_at_changed: bool,
+     now: PrimitiveDateTime,
+ ) -> Result<FieldErrors> {
+     let mut validation = Validation::new();
+     validation.check(candidate);
++    // Preserve a stored CLI choice on unrelated edits. Only the original
++    // owner-scoped row can establish that pin, never the submitted draft.
++    if let Some(harness) = candidate.harness.as_deref()
++        && harness != "nanocode"
++        && HARNESS_TYPES.contains(&harness)
++        && existing.and_then(|task| task.harness.as_deref()) != Some(harness)
++    {
++        validation.add("harness", "choose Nanocode or use automatic routing");
++    }
+     if invalid_run_at {
+         validation.add("run_at", RUN_AT_INVALID);
+     } else if candidate.cron_expression.is_some() && candidate.run_at.is_some() {
+@@ -1687,7 +1694,7 @@ async fn validate(
+     }
+     // The name is unique per owner, by author or by principal.
+     if let Some(name) = candidate.name.as_deref().filter(|name| !name.is_empty()) {
+-        let id = exclude_id.unwrap_or_default();
++        let id = existing.map(|task| task.id).unwrap_or_default();
+         let taken: bool = match owner {
+             TaskOwner::Author(author_id) => {
+                 sqlx::query_scalar(
+diff --git a/crates/centaur-console-db/tests/scheduled_tasks.rs b/crates/centaur-console-db/tests/scheduled_tasks.rs
+index 85adca46b5c6494d94267a5471de92abeec29316..2e49240563ba4602c1938524fcdda5510c38331f 100644
+--- a/crates/centaur-console-db/tests/scheduled_tasks.rs
++++ b/crates/centaur-console-db/tests/scheduled_tasks.rs
+@@ -687,6 +687,91 @@ async fn runs_a_task_with_its_model_and_reasoning_level() {
+     assert_eq!(input["reasoning"], "high");
+ }
+ 
++#[tokio::test]
++async fn schedules_can_keep_or_clear_an_existing_cli_but_cannot_pin_a_new_one() {
++    use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
++
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    fixture.author_principal().await;
++    fixture.slack_identity().await;
++    let channel = fixture.slack_id('C');
++    fixture.bot_channel(&channel, false, &[]).await;
++    let (principal, _) = fixture.channel_principal(&channel).await;
++    let pool = &fixture.admin_pool;
++    for (owner, stored) in [
++        (TaskOwner::Author(fixture.author), Owner::Author),
++        (TaskOwner::Channel(principal), Owner::Channel(principal)),
++    ] {
++        let pin = |h: &str| TaskDraft {
++            harness: Some(Some(h.to_owned())),
++            ..TaskDraft::default()
++        };
++        for h in ["codex", " CLAUDECODE ", "amp", "pi", "omp", "hermes"] {
++            let draft = TaskDraft {
++                name: Some(format!("New {h}")),
++                prompt: Some("Summarize open incidents.".to_owned()),
++                delivery_channel: Some(Some(channel.clone())),
++                ..pin(h)
++            };
++            let write = create_task(pool, owner, draft).await.unwrap();
++            assert!(write.task.is_none(), "accepted {h}");
++            let errors: Vec<_> = write.errors.entries().map(|(name, _)| name).collect();
++            assert_eq!(errors, ["harness"]);
++        }
++        let id = fixture
++            .task(
++                stored,
++                &channel,
++                Some("0 * * * *"),
++                Some("2026-08-19T12:00:00Z"),
++            )
++            .await;
++        let original = fixture.state(id).await;
++        sqlx::query("UPDATE scheduled_tasks SET harness = 'claudecode' WHERE id = $1")
++            .bind(id)
++            .execute(pool)
++            .await
++            .unwrap();
++        let edit = async |draft| update_task(pool, owner, id, draft).await.unwrap().unwrap();
++        for draft in [TaskDraft::default(), pin(" ClaudeCode ")] {
++            let task = edit(TaskDraft {
++                prompt: Some("Summarize today's incidents.".to_owned()),
++                ..draft
++            })
++            .await
++            .task
++            .unwrap();
++            assert_eq!(task.harness.as_deref(), Some("claudecode"));
++        }
++        assert!(edit(pin("codex")).await.task.is_none());
++        let cleared = edit(pin("")).await.task.unwrap();
++        assert_eq!(cleared.harness, None);
++        assert!(edit(pin("claudecode")).await.task.is_none());
++        let native = edit(pin("nanocode")).await.task.unwrap();
++        assert_eq!(native.harness.as_deref(), Some("nanocode"));
++        assert_eq!(fixture.state(id).await, original);
++
++        // Switching the harness preserves the next occurrence and its key.
++        let now = at("2026-08-19T12:00:30Z");
++        let starter = Starter::ok();
++        for _ in 0..2 {
++            scheduled_tasks::run_due(&fixture.pool, now, starter.start())
++                .await
++                .unwrap();
++        }
++        let requests = starter.requests();
++        assert_eq!(requests.len(), 1);
++        assert_eq!(requests[0].input["harness"], "nanocode");
++        assert_eq!(requests[0].input["channel"], channel);
++        assert_eq!(
++            requests[0].idempotency_key,
++            format!("scheduled-task:{id}:2026-08-19T12:00:00Z")
++        );
++    }
++}
++
+ #[tokio::test]
+ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
+     use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
+@@ -719,12 +804,12 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
+     assert_eq!(attributes, ["harness", "model", "reasoning"]);
+ 
+     // Stored trimmed, with harness and reasoning level lowercased.
+-    let created = create_task(pool, owner, draft(" OMP ", " openai/gpt-5.2 ", "HIGH"))
++    let created = create_task(pool, owner, draft(" NANOCode ", " openai/gpt-5.2 ", "HIGH"))
+         .await
+         .unwrap()
+         .task
+         .expect("valid task");
+-    assert_eq!(created.harness.as_deref(), Some("omp"));
++    assert_eq!(created.harness.as_deref(), Some("nanocode"));
+     assert_eq!(created.model.as_deref(), Some("openai/gpt-5.2"));
+     assert_eq!(created.reasoning.as_deref(), Some("high"));
+ 
+@@ -742,7 +827,7 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
+     .unwrap()
+     .and_then(|write| write.task)
+     .expect("updated task");
+-    assert_eq!(cleared_model.harness.as_deref(), Some("omp"));
++    assert_eq!(cleared_model.harness.as_deref(), Some("nanocode"));
+     assert_eq!(cleared_model.model, None);
+     assert_eq!(cleared_model.reasoning.as_deref(), Some("high"));
+ 
+diff --git a/services/console/docs/API.md b/services/console/docs/API.md
+index 21bf3a4607f422e2f09b0a3bb15f8f74eb40df1b..bbf82364a3dd2e2816187fea8152a07478f4ea50 100644
+--- a/services/console/docs/API.md
++++ b/services/console/docs/API.md
+@@ -1584,7 +1584,9 @@ Returns `201`. The plaintext `token` is included **only** in this create respons
+ 
+ Tasks run one agent prompt and deliver the result to Slack. api-rs runs them, on schedule and on demand. A task may have a five-field cron schedule in Pacific Time: each field takes numbers, `*`, ranges (`1-5`), steps on `*` or a range (`*/15`, `9-17/2`), and comma-separated lists, and the month and weekday fields also take three-letter names (`jan`, `mon-fri`). Sunday is `0` or `7`. When both day fields are restricted, a day matching either runs. Seconds, `@daily`-style shortcuts, `L`, `#`, `?`, and wrapping ranges such as `fri-mon` are rejected with `422` on `cron_expression`. Omitting `cron_expression` or sending `null` or an empty string makes it manual-only. Task IDs use the `tsk_` prefix. The `delivery_channel` can be a Slack channel ID available to the task author, or the special value `dm`, which resolves to the linked user's Slack direct message when the task is created or updated.
+ 
+-A task may also set `harness`, `model`, and `reasoning` for its agent turn. `harness` is one of the lowercase `HarnessType` values (`codex`, `amp`, `claudecode`, `nanocode`, `hermes`, `pi`, or `omp`), stored in lowercase. When api-rs has no `BRAIN_ALLOWED_SLACK_CHANNELS` setting, an omitted harness uses the deployment default. With the setting in place, an omitted harness selects Nanocode if both `wf:console_workflow` and the Slack delivery channel are listed. Other destinations use the deployment default unless that default is Nanocode, in which case they use Claude Code. An explicit `nanocode` request for an unlisted destination does not start. `model` must be a model ID that the selected harness serves, in the shape Slack's `--model` flag accepts: letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit (for example `provider/modelId` on OMP and Pi). `reasoning` is one of Slack's canonical `-rsn` levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`, and is stored lowercased. Claude Code, Pi, and OMP run a level they do not support at their default; Codex and Hermes pass the level to the model, which may reject it and fail the run; Amp and Nanocode ignore it. A new task without them runs the deployment defaults. On update, an omitted field keeps its stored value, and `null` or an empty string clears it back to the default. Console checks only the known harness names and the shape of `model`: an unconfigured harness or a model the harness rejects fails the run. The failure is not posted to Slack or recorded in `last_error`; admins can see it on the Workflows page. A persona that pins a harness or model overrides the task's; when the task asked for a different model, its `reasoning` is dropped too, while a task that sets only `reasoning` keeps it.
++A task may set `harness`, `model`, and `reasoning` for its agent turn. New harness selections must be `nanocode` or automatic (unset). Task writes trim and lowercase the name. An existing CLI pin can be kept unchanged, cleared or replaced with Nanocode. A cleared or replaced CLI pin cannot be restored. The server returns 422 with a `harness` field error for a new CLI pin.
++
++When api-rs has no `BRAIN_ALLOWED_SLACK_CHANNELS` setting, an omitted harness uses the deployment default. With the setting in place, an omitted harness selects Nanocode if both `wf:console_workflow` and the Slack delivery channel are listed. Other destinations use the deployment default unless that default is Nanocode, in which case they use Claude Code. An explicit `nanocode` request for an unlisted destination does not start. `model` must be a model ID that the selected harness serves, in the shape Slack's `--model` flag accepts: letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit (for example `provider/modelId` on OMP and Pi). `reasoning` is one of Slack's canonical `-rsn` levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`, and is stored lowercased. Claude Code, Pi, and OMP run a level they do not support at their default; Codex and Hermes pass the level to the model, which may reject it and fail the run; Amp and Nanocode ignore it. A new task without them runs the deployment defaults. On update, an omitted field keeps its stored value, and `null` or an empty string clears it back to the default. Console validates harness changes and the shape of `model`. An unconfigured harness or an unsupported model fails the run. The failure is not posted to Slack or recorded in `last_error`; admins can see it on the Workflows page. A persona that pins a harness or model overrides the task's; when the task asked for a different model, its `reasoning` is dropped too, while a task that sets only `reasoning` keeps it.
+ 
+ These endpoints use the sandbox entitlement JWT injected by `iron-proxy`. For most sandboxes, every operation requires an active Console user linked to the sandbox principal and is scoped to tasks owned by that user. A task owned by another user returns `404`.
+ 
+diff --git a/services/console/web/src/features/automation/sections/ScheduledTaskForm.test.tsx b/services/console/web/src/features/automation/sections/ScheduledTaskForm.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b5ca780c280b66b481268e7ab75e66f5a002fa6
+--- /dev/null
++++ b/services/console/web/src/features/automation/sections/ScheduledTaskForm.test.tsx
+@@ -0,0 +1,54 @@
++import { screen } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { expect, it, vi } from "vitest";
++
++import { renderRoute } from "@/test/utils";
++
++import type { ScheduledTask } from "../api";
++import { ScheduledTaskForm } from "./ScheduledTaskForm";
++
++const task: ScheduledTask = {
++  id: null,
++  name: "Incident digest",
++  prompt: "Summarize open incidents.",
++  author_id: null,
++  delivery_channel: null,
++  delivery_mode: "dm",
++  delivery_name: null,
++  direct_message_user_id: "U12345678",
++  cron_expression: null,
++  run_at: null,
++  timezone: "UTC",
++  schedule_preset: "manual",
++  schedule_label: "Manual only",
++  custom_days: [],
++  custom_time: "",
++  enabled: true,
++  harness: null,
++  model: null,
++  reasoning: null,
++  next_run_at: null,
++  last_run_at: null,
++  last_error: null,
++  created_at: null,
++  updated_at: null,
++};
++
++for (const harness of [null, "nanocode", "claudecode"] as const) {
++  it(`shows only current choices and preserves a saved ${harness ?? "automatic"} schedule`, async () => {
++    const user = userEvent.setup();
++    const onSubmit = vi.fn().mockResolvedValue(undefined);
++    const record = { ...task, id: harness ? "task1" : null, harness };
++    renderRoute(<ScheduledTaskForm task={record} submitLabel="Save task" onSubmit={onSubmit} />);
++    const trigger = screen.getByRole("combobox", { name: "Harness" });
++    await user.click(trigger);
++    const options = await screen.findAllByRole("option");
++    expect(options.map((option) => option.textContent)).toEqual(
++      harness === "claudecode" ? ["Automatic", "Nanocode", "Claude Code"] : ["Automatic", "Nanocode"],
++    );
++    await user.keyboard("{Escape}");
++    expect(trigger).toHaveFocus();
++    await user.click(screen.getByRole("button", { name: "Save task" }));
++    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ harness: harness ?? "" }));
++  });
++}
+diff --git a/services/console/web/src/features/automation/sections/ScheduledTaskForm.tsx b/services/console/web/src/features/automation/sections/ScheduledTaskForm.tsx
+index acf23ee789b74dd6b50f7435d2c5d4ee7c3662a9..c4dca2220c4dbe808d6221f8cce244e54d370bed 100644
+--- a/services/console/web/src/features/automation/sections/ScheduledTaskForm.tsx
++++ b/services/console/web/src/features/automation/sections/ScheduledTaskForm.tsx
+@@ -36,7 +36,6 @@ export const SCHEDULE_PRESET_OPTIONS: { value: SchedulePreset; label: string }[]
+ 
+ // Select items cannot be empty, so the form keeps "default" for "no override".
+ const DEFAULT_SELECT = "default";
+-const HARNESS_TYPES: HarnessType[] = ["codex", "claudecode", "amp", "nanocode", "hermes", "pi", "omp"];
+ const HARNESS_LABELS: Record<HarnessType, string> = {
+   codex: "Codex",
+   claudecode: "Claude Code",
+@@ -46,11 +45,6 @@ const HARNESS_LABELS: Record<HarnessType, string> = {
+   pi: "Pi",
+   omp: "OMP",
+ };
+-export const HARNESS_OPTIONS: { value: HarnessType | typeof DEFAULT_SELECT; label: string }[] = [
+-  { value: DEFAULT_SELECT, label: "Default" },
+-  ...HARNESS_TYPES.map((harness) => ({ value: harness, label: HARNESS_LABELS[harness] })),
+-];
+-
+ const REASONING_LEVELS: ReasoningLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+ export const REASONING_OPTIONS: { value: ReasoningLevel | typeof DEFAULT_SELECT; label: string }[] = [
+   { value: DEFAULT_SELECT, label: "Default" },
+@@ -90,7 +84,7 @@ function fromDateTimeLocalValue(local: string): string | null {
+   return date.toISOString();
+ }
+ 
+-function buildSchema(initialRunAt: string) {
++function buildSchema(initialRunAt: string, harnesses: HarnessType[]) {
+   return z
+     .object({
+       name: z.string().trim().min(1, "can't be blank").max(100, "is too long (maximum is 100 characters)"),
+@@ -102,7 +96,7 @@ function buildSchema(initialRunAt: string) {
+       custom_days: z.array(z.string()),
+       custom_time: z.string(),
+       enabled: z.boolean(),
+-      harness: z.enum([DEFAULT_SELECT, ...HARNESS_TYPES]),
++      harness: z.enum([DEFAULT_SELECT, ...harnesses]),
+       model: z
+         .string()
+         .trim()
+@@ -151,8 +145,10 @@ interface ScheduledTaskFormProps {
+ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTaskFormProps) {
+   const dmUserId = task.direct_message_user_id;
+   const initialRunAt = toDateTimeLocalValue(task.run_at);
++  const legacy = task.harness && task.harness !== "nanocode" ? task.harness : null;
++  const harnesses: HarnessType[] = legacy ? ["nanocode", legacy] : ["nanocode"];
+   const form = useForm<Values>({
+-    resolver: zodResolver(buildSchema(initialRunAt)),
++    resolver: zodResolver(buildSchema(initialRunAt, harnesses)),
+     defaultValues: {
+       name: task.name ?? "",
+       prompt: task.prompt ?? "",
+@@ -393,8 +389,15 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
+           control={form.control}
+           name="harness"
+           label="Harness"
+-          options={HARNESS_OPTIONS}
+-          hint="Default uses Nanocode for eligible channels. Other channels use the deployment default, or Claude Code if that default is Nanocode."
++          options={[
++            { value: DEFAULT_SELECT, label: "Automatic" },
++            ...harnesses.map((harness) => ({ value: harness, label: HARNESS_LABELS[harness] })),
++          ]}
++          hint={
++            legacy
++              ? `If you switch away from ${HARNESS_LABELS[legacy]}, you cannot select it again after saving.`
++              : "Automatic uses Nanocode in approved channels and the workflow default elsewhere. A Nanocode pin requires an approved destination."
++          }
+         />
+         <TextField
+           control={form.control}

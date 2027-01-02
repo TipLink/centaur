@@ -1,0 +1,179 @@
+diff --git a/services/sandbox/entrypoint.sh b/services/sandbox/entrypoint.sh
+index d40379d79d169a7494dc607511c30459ef5ad358..927d273bb759752cdfacd513ce78900c476436e5 100644
+--- a/services/sandbox/entrypoint.sh
++++ b/services/sandbox/entrypoint.sh
+@@ -6,8 +6,8 @@ FIREWALL_HOSTNAME="${FIREWALL_HOST:-firewall}"
+ STATE_DIR="${CENTAUR_STATE_DIR:-$HOME_DIR/state}"
+ 
+ # api-rs sets CENTAUR_WORKLOAD=workflow-host on sandboxes that only run
+-# workflow_host.py. Agent turns a workflow starts get their own sandbox, so the
+-# Codex, system prompt and GitHub credential steps below are skipped there.
++# workflow_host.py. A workflow dispatches agent turns through the API. It can
++# still run brokered headless Claude jobs here, so keep Claude and tool setup.
+ AGENT_SETUP=1
+ if [ "${CENTAUR_WORKLOAD:-}" = "workflow-host" ]; then
+     AGENT_SETUP=0
+@@ -58,23 +58,28 @@ if [ -n "${TOOL_DIRS:-}" ]; then
+ fi
+ 
+ if [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ]; then
+-    mkdir -p "$STATE_DIR/workspace" "$STATE_DIR/uploads" "$STATE_DIR/branches" "$STATE_DIR/codex" "$STATE_DIR/claude" "$STATE_DIR/pi" "$STATE_DIR/omp"
+-    rm -rf "$HOME_DIR/.codex" "$HOME_DIR/.claude" "$HOME_DIR/.pi" "$HOME_DIR/.omp" "$HOME_DIR/uploads" "$HOME_DIR/branches"
+-    ln -s "$STATE_DIR/codex" "$HOME_DIR/.codex"
++    mkdir -p "$STATE_DIR/workspace" "$STATE_DIR/uploads" "$STATE_DIR/branches" "$STATE_DIR/claude"
++    rm -rf "$HOME_DIR/.claude" "$HOME_DIR/uploads" "$HOME_DIR/branches"
+     ln -s "$STATE_DIR/claude" "$HOME_DIR/.claude"
+-    ln -s "$STATE_DIR/pi" "$HOME_DIR/.pi"
+-    ln -s "$STATE_DIR/omp" "$HOME_DIR/.omp"
+     ln -s "$STATE_DIR/uploads" "$HOME_DIR/uploads"
+     ln -s "$STATE_DIR/branches" "$HOME_DIR/branches"
++    if [ "$AGENT_SETUP" = "1" ]; then
++        mkdir -p "$STATE_DIR/codex" "$STATE_DIR/pi" "$STATE_DIR/omp"
++        rm -rf "$HOME_DIR/.codex" "$HOME_DIR/.pi" "$HOME_DIR/.omp"
++        ln -s "$STATE_DIR/codex" "$HOME_DIR/.codex"
++        ln -s "$STATE_DIR/pi" "$HOME_DIR/.pi"
++        ln -s "$STATE_DIR/omp" "$HOME_DIR/.omp"
++    fi
+     export CENTAUR_PERSISTENT_STATE=1
+ fi
+ 
+-mkdir -p "$HOME_DIR/.config/amp" "$HOME_DIR/.pi/agent"
++if [ "$AGENT_SETUP" = "1" ]; then
++    mkdir -p "$HOME_DIR/.config/amp" "$HOME_DIR/.pi/agent"
+ 
+-# Pi: declare Gemini models newer than Pi's bundled catalog. The `google`
+-# provider reads GEMINI_API_KEY, an iron-proxy placeholder in the sandbox.
+-# Keep the IDs in sync with MODELS in crates/harness-server/src/pi.rs.
+-cat > "$HOME_DIR/.pi/agent/models.json" <<'EOF'
++    # Pi: declare Gemini models newer than Pi's bundled catalog. The `google`
++    # provider reads GEMINI_API_KEY, an iron-proxy placeholder in the sandbox.
++    # Keep the IDs in sync with MODELS in crates/harness-server/src/pi.rs.
++    cat > "$HOME_DIR/.pi/agent/models.json" <<'EOF'
+ {
+   "providers": {
+     "google": {
+@@ -118,14 +123,14 @@ cat > "$HOME_DIR/.pi/agent/models.json" <<'EOF'
+ }
+ EOF
+ 
+-# ── Write harness configs (no MCP — adds ~10s startup overhead) ───────────────
+-cat > "$HOME_DIR/.config/amp/settings.json" <<EOF
++    cat > "$HOME_DIR/.config/amp/settings.json" <<EOF
+ {
+   "amp.experimental.compaction": 95,
+   "amp.proxy": "http://${FIREWALL_HOSTNAME}:8080",
+   "amp.git.commit.coauthor.enabled": false
+ }
+ EOF
++fi
+ 
+ # ── Mock Google ADC for sandbox-only SDK initialization ─────────────────────
+ # Some Google client libraries refuse to initialize without ADC, even when the
+@@ -181,19 +186,21 @@ fi
+ #     installed and the api-key login step is skipped so iron-proxy can
+ #     inject the brokered Bearer + chatgpt-account-id headers.
+ CODEX_AUTH_MODE="${CODEX_AUTH_MODE:-api_key}"
+-mkdir -p "$HOME_DIR/.codex"
+-if [ "$CODEX_AUTH_MODE" = "access_token" ] && [ -f /etc/centaur/codex-auth.default.json ]; then
+-    cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
+-    chmod 600 "$HOME_DIR/.codex/auth.json"
+-    seed-hermes-codex-auth "$HOME_DIR/.codex/auth.json" "$HOME_DIR/.hermes/auth.json"
+-elif [ ! -f "$HOME_DIR/.codex/auth.json" ] && [ -f /etc/centaur/codex-auth.default.json ]; then
+-    cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
+-    chmod 600 "$HOME_DIR/.codex/auth.json"
+-fi
+ HARNESS_CONFIG_DIR="${CENTAUR_HARNESS_CONFIG_DIR:-$HOME_DIR/harness}"
+-if [ "$AGENT_SETUP" = "0" ]; then
+-    :
+-elif [ -f "$HARNESS_CONFIG_DIR/codex/config.toml" ]; then
++if [ "$AGENT_SETUP" = "1" ]; then
++    mkdir -p "$HOME_DIR/.codex"
++    if [ -f /etc/centaur/codex-auth.default.json ] \
++            && { [ "$CODEX_AUTH_MODE" = "access_token" ] || [ ! -f "$HOME_DIR/.codex/auth.json" ]; }; then
++        cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
++        chmod 600 "$HOME_DIR/.codex/auth.json"
++        if [ "$CODEX_AUTH_MODE" = "access_token" ]; then
++            seed-hermes-codex-auth "$HOME_DIR/.codex/auth.json" "$HOME_DIR/.hermes/auth.json"
++        fi
++    fi
++    if [ ! -f "$HARNESS_CONFIG_DIR/codex/config.toml" ]; then
++        echo "missing Codex harness config: $HARNESS_CONFIG_DIR/codex/config.toml" >&2
++        exit 1
++    fi
+     cp "$HARNESS_CONFIG_DIR/codex/config.toml" "$HOME_DIR/.codex/config.toml"
+     CODEX_CONFIG_PATH="$HOME_DIR/.codex/config.toml" python3 - <<'PYEOF'
+ from pathlib import Path
+@@ -362,9 +369,6 @@ PYEOF
+     # Optional enrichment: never block sandbox startup on the model catalog.
+     configure-codex-models "$HOME_DIR/.codex/config.toml" \
+         || echo "configure-codex-models failed; using Codex's bundled model catalog" >&2
+-else
+-    echo "missing Codex harness config: $HARNESS_CONFIG_DIR/codex/config.toml" >&2
+-    exit 1
+ fi
+ 
+ # ── Claude Code settings ────────────────────────────────────────────────────
+diff --git a/services/sandbox/test_entrypoint.py b/services/sandbox/test_entrypoint.py
+index 7c61431dca5e4c848b92b35149b489a83d966b7e..efc1128dbfc5a126c21dac50b22ad4f2cad527f9 100644
+--- a/services/sandbox/test_entrypoint.py
++++ b/services/sandbox/test_entrypoint.py
+@@ -25,7 +25,7 @@ HELPERS = (
+ 
+ 
+ class EntrypointTest(unittest.TestCase):
+-    def _boot(self, extra_env: dict[str, str]) -> tuple[set[str], Path]:
++    def _boot(self, extra_env: dict[str, str], *, persistent: bool = False) -> tuple[set[str], Path]:
+         """Run the real entrypoint with stub helpers; return their calls and the home."""
+         tempdir = tempfile.TemporaryDirectory()
+         self.addCleanup(tempdir.cleanup)
+@@ -37,6 +37,8 @@ class EntrypointTest(unittest.TestCase):
+         claude_settings = home / "harness" / "claude" / "settings.json"
+         for directory in (tools, bin_dir, codex_config.parent, claude_settings.parent):
+             directory.mkdir(parents=True)
++        if persistent:
++            (home / "state").mkdir()
+         codex_config.write_text('model = "test"\n')
+         claude_settings.write_text("{}\n")
+         calls = root / "calls"
+@@ -64,7 +66,8 @@ class EntrypointTest(unittest.TestCase):
+             },
+         )
+         self.assertEqual(result.returncode, 0, result.stderr)
+-        self.assertEqual(result.stdout.strip(), str(home / "workspace"))
++        workspace = (home / "state" if persistent else home) / "workspace"
++        self.assertEqual(result.stdout.strip(), str(workspace))
+         self.assertTrue((home / ".ready").is_file())
+         self.assertTrue((home / ".claude" / "settings.json").is_file())
+         adc = home / ".config" / "gcloud" / "application_default_credentials.json"
+@@ -83,11 +86,31 @@ class EntrypointTest(unittest.TestCase):
+                 seen, home = self._boot(env)
+                 self.assertEqual(seen, AGENT_ONLY | SHARED)
+                 self.assertTrue((home / ".codex" / "config.toml").is_file())
++                self.assertTrue((home / ".config/amp/settings.json").is_file())
++                self.assertTrue((home / ".pi/agent/models.json").is_file())
+ 
+     def test_workflow_host_skips_agent_only_setup(self) -> None:
+         seen, home = self._boot({"CENTAUR_WORKLOAD": "workflow-host"})
+         self.assertEqual(seen, SHARED)
+         self.assertFalse((home / ".codex" / "config.toml").exists())
++        for path in (".codex", ".hermes", ".config/amp", ".pi", ".omp"):
++            self.assertFalse((home / path).exists(), path)
++
++    def test_persistent_workflow_host_keeps_shared_state_without_agent_profiles(self) -> None:
++        for workload in ("agent", "workflow-host"):
++            with self.subTest(workload=workload):
++                _, home = self._boot({"CENTAUR_WORKLOAD": workload}, persistent=True)
++                for name in (".claude", "uploads", "branches"):
++                    self.assertEqual((home / name).readlink(), home / "state" / name.lstrip("."))
++                for name in ("codex", "pi", "omp"):
++                    profile = home / f".{name}"
++                    target = home / "state" / name
++                    if workload == "agent":
++                        self.assertEqual(profile.readlink(), target)
++                        self.assertTrue(target.is_dir())
++                    else:
++                        self.assertFalse(profile.is_symlink())
++                        self.assertFalse(target.exists())
+ 
+ 
+ if __name__ == "__main__":

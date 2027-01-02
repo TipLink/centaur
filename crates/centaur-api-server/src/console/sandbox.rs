@@ -181,6 +181,13 @@ pub(crate) struct TurnRequester {
     slack_team_id: Option<String>,
 }
 
+impl TurnRequester {
+    pub(super) fn matches_slack(&self, caller: &centaur_session_core::TurnCaller) -> bool {
+        matches!(caller, centaur_session_core::TurnCaller::Slack { team, user }
+            if self.slack_team_id.as_ref() == Some(team) && self.slack_user_id.as_ref() == Some(user))
+    }
+}
+
 /// What a successfully authenticated sandbox request carries to its handler.
 #[derive(Clone, Debug)]
 pub(crate) struct SandboxBinding {
@@ -214,6 +221,10 @@ impl SandboxBinding {
         let Some(principal) = self.requester.as_ref() else {
             return Ok(None);
         };
+        // A revoked personal token must never be reinterpreted as a room token.
+        if principal.kind == "user" && active_user(pool, principal).await?.is_none() {
+            return Err(ApiError::Forbidden("requester is no longer active".into()));
+        }
         Self::identity(pool, principal).await
     }
 
@@ -231,6 +242,11 @@ impl SandboxBinding {
         else {
             return Ok(None);
         };
+        // A turn may outlive the person who started it. Keep its historical
+        // attribution, but never attest an inactive speaker to a live tool.
+        if active_user(pool, &principal).await?.is_none() {
+            return Ok(None);
+        }
         Self::identity(pool, &principal).await
     }
 
@@ -414,6 +430,19 @@ pub(crate) async fn authenticate_sandbox(
     Ok(SandboxAuthentication::Authenticated(Box::new(caller)))
 }
 
+async fn active_user(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+) -> Result<Option<ConsoleUser>, ApiError> {
+    let Some(id) = principal.console_user_id else {
+        return Ok(None);
+    };
+    Ok(find_console_user(pool, id)
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?
+        .filter(|user| user.status == ConsoleUserStatus::Active))
+}
+
 /// The linked active Console user for a sandbox token, along with whether the
 /// caller passes the home-team delegated admin rule.
 pub(crate) async fn sandbox_actor(
@@ -429,14 +458,7 @@ pub(crate) async fn sandbox_actor(
     else {
         return Ok(None);
     };
-    let Some(user_id) = principal.console_user_id else {
-        return Ok(None);
-    };
-    let Some(user) = find_console_user(pool, user_id)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?
-        .filter(|user| user.status == ConsoleUserStatus::Active)
-    else {
+    let Some(user) = active_user(pool, &principal).await? else {
         return Ok(None);
     };
     let dm_provenance = context.proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
@@ -461,12 +483,7 @@ async fn delegated_admin(
     else {
         return Ok(None);
     };
-    let user = match principal.console_user_id {
-        Some(user_id) => find_console_user(pool, user_id)
-            .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?,
-        None => None,
-    };
+    let user = active_user(pool, &principal).await?;
     Ok(sandbox_admin_allowed(&principal, user.as_ref())
         .then_some(user)
         .flatten())

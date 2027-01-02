@@ -4,7 +4,6 @@ import {
   buildSlackResponseContextBlock,
   defaultModelForHarness,
   defaultReasoningForHarness,
-  defaultServiceTierForHarness,
   effectiveReasoningForHarness,
   harnessDisplayName,
   modelDisplayName,
@@ -89,12 +88,30 @@ describe('reasoningForModel', () => {
     }
   })
 
-  test('forwards only supported Nanocode Fable efforts without widening Codex', () => {
-    for (const model of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5']) {
+  test('applies the same effort rules to Brain model aliases and full IDs', () => {
+    for (const [alias, id] of [
+      ['luna', 'gpt-6-luna'],
+      ['terra', 'gpt-6.1-terra'],
+      ['astra', 'gpt-6.2-astra'],
+      ['sol', 'gpt-6.2-sol']
+    ] as const) {
+      for (const effort of allEfforts) {
+        expect(reasoningForModel('nanocode', alias, effort)).toBe(reasoningForModel('nanocode', id, effort))
+      }
+      expect(reasoningForModel('codex', alias, 'medium')).toBeUndefined()
+    }
+  })
+
+  test('forwards only supported Nanocode Claude efforts without widening Codex', () => {
+    for (const model of [
+      'claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5',
+      'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5'
+    ]) {
       for (const effort of ['medium', 'high', 'low', 'xhigh', 'max']) {
         expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
       }
-      for (const effort of ['none', 'minimal', 'ultra']) {
+      expect(reasoningForModel('nanocode', model, 'none')).toBe(model === 'claude-haiku-5-5' ? 'none' : undefined)
+      for (const effort of ['minimal', 'ultra']) {
         expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
       }
       expect(reasoningForModel('codex', model, 'medium')).toBeUndefined()
@@ -180,19 +197,17 @@ describe('defaultModelForHarness', () => {
   const bakedClaudeModel = claudeSettings.model
   const bakedCodexModel = (codexConfig as { model: string }).model
 
-  test('reads the baked default model from the repo harness config files', () => {
-    expect(bakedClaudeModel).toBeTruthy()
-    expect(bakedCodexModel).toBeTruthy()
-    expect(defaultModelForHarness('claudecode')).toBe(bakedClaudeModel)
-    expect(defaultModelForHarness('codex')).toBe(bakedCodexModel)
-    expect(defaultModelForHarness('nanocode')).toBe(bakedCodexModel)
+  test('only reports an explicitly configured default for that harness', () => {
+    const configured = { codex: bakedCodexModel, claudecode: bakedClaudeModel, nanocode: 'luna' }
+    expect(defaultModelForHarness('claudecode', configured)).toBe(bakedClaudeModel)
+    expect(defaultModelForHarness('codex', configured)).toBe(bakedCodexModel)
+    expect(defaultModelForHarness('nanocode', configured)).toBe('luna')
+    expect(defaultModelForHarness('nanocode', { codex: bakedCodexModel })).toBeUndefined()
   })
 
-  test('prefers the deployment-configured model over the baked default', () => {
-    const configured = { claudecode: 'claude-fable-5' }
-    expect(defaultModelForHarness('claudecode', configured)).toBe('claude-fable-5')
-    expect(defaultModelForHarness('codex', configured)).toBe(bakedCodexModel)
-    expect(defaultModelForHarness('claudecode', { claudecode: '   ' })).toBe(bakedClaudeModel)
+  test('does not guess a model from an absent or blank setting', () => {
+    expect(defaultModelForHarness('codex')).toBeUndefined()
+    expect(defaultModelForHarness('claudecode', { claudecode: '   ' })).toBeUndefined()
     for (const harness of ['pi', 'omp']) {
       expect(defaultModelForHarness(harness, { [harness]: 'anthropic/claude-opus-4-8' })).toBe(
         'anthropic/claude-opus-4-8'
@@ -202,7 +217,7 @@ describe('defaultModelForHarness', () => {
   })
 
   test('is case-insensitive and trims', () => {
-    expect(defaultModelForHarness(' CLAUDECODE ')).toBe(bakedClaudeModel)
+    expect(defaultModelForHarness(' CLAUDECODE ', { claudecode: ` ${bakedClaudeModel} ` })).toBe(bakedClaudeModel)
   })
 
   test('returns undefined for harnesses without a fixed default', () => {
@@ -218,10 +233,12 @@ describe('defaultReasoningForHarness', () => {
   const bakedCodexReasoning = (codexConfig as { model_reasoning_effort: string })
     .model_reasoning_effort
 
-  test('reads the baked Codex reasoning default', () => {
+  test('does not inherit CLI reasoning defaults on Brain', () => {
+    const configured = { codex: bakedCodexReasoning }
     expect(bakedCodexReasoning).toBe('medium')
-    expect(defaultReasoningForHarness('codex')).toBe(bakedCodexReasoning)
-    expect(defaultReasoningForHarness('nanocode')).toBe(bakedCodexReasoning)
+    expect(defaultReasoningForHarness('codex', configured)).toBe('medium')
+    expect(defaultReasoningForHarness('nanocode', configured)).toBeUndefined()
+    expect(defaultReasoningForHarness('nanocode', { ...configured, nanocode: 'low' })).toBe('low')
     expect(defaultReasoningForHarness('claudecode')).toBeUndefined()
   })
 
@@ -243,14 +260,13 @@ describe('defaultReasoningForHarness', () => {
   })
 })
 
-describe('defaultServiceTierForHarness', () => {
-  const bakedServiceTier = (codexConfig as { service_tier: string }).service_tier
-
-  test('reports the baked Codex service tier only for the Codex harness', () => {
-    expect(bakedServiceTier).toBe('fast')
-    expect(defaultServiceTierForHarness('codex')).toBe(bakedServiceTier)
-    expect(defaultServiceTierForHarness('claudecode')).toBeUndefined()
+test('a sandbox tier never appears in the Brain footer', () => {
+  const cli = codexConfig as { service_tier: string }
+  expect(cli.service_tier).toBe('fast')
+  const block = buildSlackResponseContextBlock({
+    harnessType: 'nanocode', model: 'gpt-6.3-astra', reasoning: 'medium', metadataEnabled: true
   })
+  expect(block?.elements[0]?.text).toBe('Astra 6.3 · Nanocode · Medium')
 })
 
 describe('modelDisplayName', () => {

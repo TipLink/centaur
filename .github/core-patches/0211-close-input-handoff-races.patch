@@ -1,0 +1,426 @@
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 6638a5e196ea5e8fccacff07760879890f91e9aa..648dc79def3c10e04c6fb5fce9a53ccf25127eeb 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -1108,6 +1108,11 @@ impl IntoResponse for ThreadError {
+                 Json(json!({"code":"no_active_execution","error":"no running turn to steer"})),
+             )
+                 .into_response(),
++            Self::TargetEnded => (
++                StatusCode::CONFLICT,
++                Json(json!({"code":"target_ended","error":"steer target changed"})),
++            )
++                .into_response(),
+             Self::SeparateTurn => (
+                 StatusCode::CONFLICT,
+                 Json(
+@@ -3592,10 +3597,7 @@ pub(crate) mod tests {
+             let mut stale = message("exe_2", true, true);
+             stale["metadata"]["steer_execution_id"] = json!("earlier");
+             let (status, body) = brain.submit_body(thread, stale).await;
+-            assert_eq!(
+-                (status, &body["error"]),
+-                (409, &json!("steer target changed"))
+-            );
++            assert_eq!((status, &body["code"]), (409, &json!("target_ended")));
+             // The refused id was never stored, so it can still join, or run on its own.
+             let (status, body) = brain
+                 .submit_body(thread, message("exe_2", true, true))
+@@ -3846,7 +3848,8 @@ pub(crate) mod tests {
+     }
+ 
+     /// A shared turn holds nothing of the person who started it, so a teammate
+-    /// can add to it whoever has linked accounts. Unknown or private access waits.
++    /// can add to it whoever has linked accounts. Trace redaction may still
++    /// hide every host, including when the host lookup failed.
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn a_teammate_steers_a_shared_account_turn() {
+         let ada = json!({"principal":"prn_ada","accounts":[],"expires_at":i64::MAX});
+@@ -3857,15 +3860,12 @@ pub(crate) mod tests {
+             // Nobody is linked, so the turn holds only what the sender also has.
+             (Value::Null, Value::Null),
+         ] {
+-            let unlinked = owner.is_null() && sender.is_null();
+             for hosts in [
+                 None,
+                 Some(vec!["gmail.googleapis.com"]),
+                 Some(vec!["*"]),
+                 Some(vec![]),
+             ] {
+-                // Even a room-owned credential can require full trace redaction.
+-                let joins = unlinked || hosts.is_some();
+                 let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+                 let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
+                 let thread = "api:acl_a:s:room";
+@@ -3936,26 +3936,21 @@ pub(crate) mod tests {
+                 // The first steer renews the turn's token. The second still joins.
+                 for id in ["exe_2", "exe_3"] {
+                     let (status, body) = steer(id, "acl_a", &sender, true).await;
+-                    if joins {
+-                        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
+-                    } else {
+-                        assert_eq!(status, 409, "{body}");
+-                        assert_eq!(body["error"], "account turns require a separate input");
+-                    }
++                    assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
+                 }
+                 gate.add_permits(10);
+             }
+         }
+     }
+ 
+-    /// A private chat takes only its owner. Neither a shared chat with
+-    /// unrestricted hosts nor a private chat can admit a teammate.
++    /// A private chat takes only its owner, even if a caller marks the
++    /// sender as a teammate. Trace classification cannot turn it into a room.
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn only_its_owner_steers_a_private_turn() {
+-        for kind in ["p", "s"] {
++        for (hosts, teammate) in [(Some(Vec::new()), false), (None, true)] {
+             let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+             let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
+-            let thread = format!("api:acl_a:{kind}:{}", uuid::Uuid::new_v4());
++            let thread = format!("api:acl_a:p:{}", uuid::Uuid::new_v4());
+             let submit = async |id: &str, steer: bool, approver: Value, teammate: bool| {
+                 let grant = TurnGrant {
+                     principal: "prn_shared".into(),
+@@ -3968,7 +3963,7 @@ pub(crate) mod tests {
+                 };
+                 let token = brain
+                     .signer
+-                    .sign_with_private_hosts(&grant, (kind == "p").then(Vec::new), now())
++                    .sign_with_private_hosts(&grant, hosts.clone(), now())
+                     .unwrap()
+                     .0;
+                 let mut metadata = json!({"api_client_id":"acl_a"});
+@@ -3998,7 +3993,7 @@ pub(crate) mod tests {
+             .await
+             .unwrap();
+             for other in [json!({"principal":"prn_grace"}), Value::Null] {
+-                let (status, body) = submit("exe_2", true, other, kind == "s").await;
++                let (status, body) = submit("exe_2", true, other, teammate).await;
+                 assert_eq!(status, 409, "{body}");
+                 assert_eq!(body["error"], "account turns require a separate input");
+             }
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index b16e157fc40897c027c2256999af02e5751c005c..4f8534f306defbb92eda32f7b724d8d1db4ef037 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -341,6 +341,7 @@ pub enum ThreadError {
+     Conflict(String),
+     Retired,
+     NoActiveTurn,
++    TargetEnded,
+     SeparateTurn,
+     Internal(String),
+ }
+@@ -1927,11 +1928,15 @@ impl Thread {
+                 .running()
+                 .await
+                 .map_err(|error| internal(&error))?
+-                .ok_or(ThreadError::NoActiveTurn)?;
+-            // Never acknowledge A as the recipient if B became active while
+-            // the API was resolving credentials. Nothing has been queued yet.
++                .ok_or(if expected_execution.is_some() {
++                    ThreadError::TargetEnded
++                } else {
++                    ThreadError::NoActiveTurn
++                })?;
++            // The original target can end while the API resolves credentials.
++            // Do not convert its correction into input for a different task.
+             if expected_execution.is_some_and(|expected| expected != running.request_id) {
+-                return Err(ThreadError::Conflict("steer target changed".into()));
++                return Err(ThreadError::TargetEnded);
+             }
+             let fields = caller_metadata.unwrap_or(&Value::Null);
+             let sender = Sender::Message {
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 0ebc7a0273cbc543e88f9b2b435dc8b76602e2a9..be6e6ebbfefadf842fe8cf097d2649865b055e51 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -71,6 +71,10 @@ impl BrainError {
+         self.conflicts_with("no_active_execution")
+     }
+ 
++    pub(super) fn target_ended(&self) -> bool {
++        self.conflicts_with("target_ended")
++    }
++
+     pub(super) fn private_turn(&self) -> bool {
+         self.conflicts_with("private_turn")
+     }
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 3e36d63cb25b77b1f59204c5fefe08ba59a9eb4e..89357c73da8e05154d692e3c3e1e7947025492fc 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -653,6 +653,14 @@ pub struct SteeringOutcome {
+ }
+ 
+ impl SteeringOutcome {
++    fn unconfirmed(reason: Option<SteeringReason>) -> Self {
++        Self {
++            status: SteeringStatus::DeliveryUnknown,
++            reason,
++            ..Self::idle()
++        }
++    }
++
+     fn idle() -> Self {
+         Self {
+             status: SteeringStatus::NoActiveExecution,
+@@ -3966,6 +3974,11 @@ impl SessionRuntime {
+                     if error.no_running_turn() {
+                         return SteeringOutcome::idle();
+                     }
++                    if error.target_ended() {
++                        // A concurrent delivery might have reached the original
++                        // turn. Resolve its receipt without ever targeting the successor.
++                        return SteeringOutcome::unconfirmed(Some(SteeringReason::TargetEnded));
++                    }
+                     let status = if error.is_rejected() {
+                         SteeringStatus::NotDelivered
+                     } else {
+@@ -8745,11 +8758,10 @@ impl KeyedInput<'_> {
+             Some(Value::Null) => Some(SteeringOutcome::idle()),
+             Some(Value::String(id)) if status.running.as_ref() == Some(id) => None,
+             target => Some(SteeringOutcome {
+-                status: SteeringStatus::DeliveryUnknown,
+-                execution_id: None,
+-                started_by_api_client: false,
+-                reason: target.is_some().then_some(SteeringReason::TargetEnded),
+                 steer_id: Some(self.id.clone()),
++                ..SteeringOutcome::unconfirmed(
++                    target.is_some().then_some(SteeringReason::TargetEnded),
++                )
+             }),
+         }
+     }
+@@ -10869,6 +10881,11 @@ mod tests {
+         let private = Some(SteeringReason::PrivateTurn);
+         for (code, status, why) in [
+             ("private_turn", SteeringStatus::NotDelivered, private),
++            (
++                "target_ended",
++                SteeringStatus::DeliveryUnknown,
++                Some(SteeringReason::TargetEnded),
++            ),
+             ("unknown", SteeringStatus::NotDelivered, None),
+             (
+                 "no_active_execution",
+@@ -10894,7 +10911,10 @@ mod tests {
+             assert_eq!((result.status, result.reason), (status, why));
+             assert_eq!(
+                 result.execution_id.is_none(),
+-                status == SteeringStatus::NoActiveExecution
++                matches!(
++                    status,
++                    SteeringStatus::NoActiveExecution | SteeringStatus::DeliveryUnknown
++                )
+             );
+         }
+     }
+diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
+index b7a8eab337b7d68a67cb04e52e2ce0ce8ec72c73..3bcf308534d3185cd466fc6bf217e26c5e00d869 100644
+--- a/e2e/lib/index.ts
++++ b/e2e/lib/index.ts
+@@ -261,16 +261,11 @@ export const model = {
+     }
+     return [...outputs.values()]
+   },
+-  /** What the harness's shell tool returned for a `runs` script's command, as the model received it. */
++  /** Decode the shell output of every call, including calls from a scripted sequence. */
+   async commandOutput(script: Script): Promise<string> {
+-    for (const { body } of await modelRequests(script.token)) {
+-      const outputs = (Array.isArray(body.input) ? body.input : [])
+-        .filter((item: any) => String(item?.type ?? '').endsWith('_call_output'))
+-        .map((item: any) => (typeof item.output === 'string' ? item.output : contentText(item.output)))
+-        .map(commandText)
+-      if (outputs.length > 0) return outputs.join('\n')
+-    }
+-    throw new Error(`the harness returned no command output for script ${script.token}`)
++    const outputs = await model.toolOutputs(script)
++    if (!outputs.length) throw new Error(`the harness returned no command output for script ${script.token}`)
++    return outputs.map(commandText).join('\n')
+   },
+   /** Ask through the harness's native question tool, then finish after its answer. */
+   asks(questions: Question[], text = 'Thanks. The task continued.'): Script {
+diff --git a/e2e/tests/tools.test.ts b/e2e/tests/tools.test.ts
+index e98be45034050414ee909687a760a7b56da0caf2..e4c282535d7178489750bda3b0bdea6c47e50ac9 100644
+--- a/e2e/tests/tools.test.ts
++++ b/e2e/tests/tools.test.ts
+@@ -26,30 +26,38 @@ function fields(output: string): Record<string, string> {
+ 
+ test('allowlisted tools mount as CLIs the harness can call, and others do not', async () => {
+   const marker = `e2e-${randomUUID().slice(0, 8)}`
+-  const script = model.runs(
++  // A long shell call can return partial output. Ask for each interface
++  // separately so the model observes the result of every check.
++  const checks = [
+     [
+       `echo "catalog=$(centaur-tools list | cut -f1 | sort | paste -sd, -)"`,
+       `echo "demo_dir=$(centaur-tools which demo)"`,
+       `echo "demo_shim=$(command -v demo)"`,
+-      `echo "ssh_shim=$(command -v remote-ssh)"`,
++      `echo "ssh_shim=$(command -v remote-ssh)"`
++    ],
++    [
+       `demo --help > /tmp/demo-help; echo "help_exit=$?"`,
+       `echo "help_lists_health=$(grep -c health /tmp/demo-help)"`,
+       // The CLI path a harness takes: the shim runs the package's typer app.
+       `demo health > /tmp/demo-health; echo "health_exit=$?"`,
+       `echo "health=$(python3 -c 'import json; d = json.load(open("/tmp/demo-health")); print(d["ok"], d["details"]["pong"])')"`,
+-      `remote-ssh --help > /dev/null; echo "ssh_help_exit=$?"`,
++      `remote-ssh --help > /dev/null; echo "ssh_help_exit=$?"`
++    ],
++    [
+       // The Python-client path workflows take: a client method with JSON arguments.
+       `echo "call=$(centaur-tools call demo echo '{"message": "${marker}"}')"`,
+       `centaur-tools call demo echo '{"msg": "wrong"}' 2> /tmp/bad-call; echo "bad_call_exit=$?"`,
+-      `echo "bad_call_usage=$(grep -c 'invalid arguments for echo' /tmp/bad-call)"`,
++      `echo "bad_call_usage=$(grep -c 'invalid arguments for echo' /tmp/bad-call)"`
++    ],
++    [
+       // Baked into the image under TOOLS_PATH, but not allowlisted.
+       `echo "slack_in_image=$(test -f /opt/centaur/tools/productivity/slack/pyproject.toml && echo yes || echo no)"`,
+       `command -v slack > /dev/null; echo "slack_shim_exit=$?"`,
+       `centaur-tools run slack --help 2> /tmp/slack-run; echo "slack_run_exit=$?"`,
+       `echo "slack_run_error=$(cat /tmp/slack-run)"`
+-    ].join('\n'),
+-    'Tools checked.'
+-  )
++    ]
++  ]
++  const script = model.sequence(checks.map(lines => ({ run: lines.join('\n') })), 'Tools checked.')
+   const thread = newAgent()
+   const turn = await thread.turn(script)
+   expect(turn.reply).toBe('Tools checked.')
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index e42c6a4074e1cac1b27a9b7c9585319fc147fbcd..4e4b54102e23819420148ec0937df8d03490563a 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -2474,13 +2474,14 @@ async function syncThreadMessageToSession(
+   const messageIds = new Set(state.forwardedMessageIds ?? [])
+   const executedMessageIds = new Set(state.executedMessageIds ?? [])
+   const attachmentsProvided = state.attachmentsProvided ?? undefined
+-  const shouldStartExecution =
+-    input.mode === 'execute' && state.activeExecution !== true && !executedMessageIds.has(message.id)
++  // Another mention can backfill this message as history before its own
++  // delivery. Only a command receipt can settle a live mention.
++  const pendingCommand = input.mode === 'execute' && !executedMessageIds.has(message.id)
++  const shouldStartExecution = pendingCommand && state.activeExecution !== true
+   const shouldRefreshThreadContext = shouldStartExecution && isSlackThreadReply(message)
+   const shouldIncludeContext =
+     shouldStartExecution && (state.historyForwarded !== true || shouldRefreshThreadContext)
+-  const isDuplicateIncrementalMessage =
+-    messageIds.has(message.id) && !shouldStartExecution && !shouldIncludeContext
++  const isDuplicateIncrementalMessage = messageIds.has(message.id) && !pendingCommand
+   const trace: SlackbotV2Trace = {
+     includeContext: shouldIncludeContext,
+     messageId: message.id,
+@@ -3067,8 +3068,16 @@ async function syncThreadMessageToSession(
+     } else {
+       await thread.setState(update)
+     }
+-    // Slack hides the status on each mention. Ordinary Brain steers have
+-    // no execution-scoped delivery event, so use the confirmed append.
++    if (steering?.status === 'delivery_unknown' && message.author.userId) {
++      await withSlackApiTimeout(input.options, 'post delivery notice', () =>
++        thread.postEphemeral(message.author.userId,
++          "I couldn't confirm that Fineas received this message. Check the thread before sending it again.",
++          { fallbackToDM: false })
++      ).catch(error => traceWarn(input.options, 'slackbotv2_delivery_notice_failed', trace,
++        { error: errorMessage(error) }))
++    }
++    // Slack hides the status on each mention. Restore it as soon as the
++    // append is confirmed, even if the model has not yet read the steer.
+     if (effectiveHarnessType === 'nanocode' && steering?.status === 'delivered' &&
+       !steering.started_by_api_client && steering.execution_id &&
+       latest.renderObligation?.executionId === steering.execution_id) {
+@@ -3190,7 +3199,7 @@ async function syncThreadMessageToSession(
+ 
+   if (!shouldStartExecution) {
+     try {
+-      if (messagesToAppend.length > 0) {
++      if (messagesToAppend.length > 0 || pendingCommand) {
+         await forwardToSessionApi(input.options, forwardInput, {
+           onMessagesAppended: commitMessagesAppended
+         })
+@@ -3382,14 +3391,6 @@ async function syncThreadMessageToSession(
+     })
+     finishSteeringReaction(input, trace)
+     if (skipExecute) {
+-      if (steering?.status === 'delivery_unknown' && message.author.userId) {
+-        await withSlackApiTimeout(input.options, 'post delivery notice', () =>
+-          thread.postEphemeral(message.author.userId,
+-            "I couldn't confirm that Fineas received this message. Check the thread before sending it again.",
+-            { fallbackToDM: false })
+-        ).catch(error => traceWarn(input.options, 'slackbotv2_delivery_notice_failed', trace,
+-          { error: errorMessage(error) }))
+-      }
+       if (queuedPendingTurn) schedulePendingTurns(thread, input, trace)
+       recordForward(input.mode, 'complete', traceStartedAtMs)
+       return input.pendingTurn && queuedPendingTurn ? 'deferred' : undefined
+@@ -3480,12 +3481,8 @@ async function syncThreadMessageToSession(
+       // successful retry replaces it with the live render, and exhaustion
+       // falls through to the visible error notice below (which clears it).
+       //
+-      // If another mention starts an execution before the retry fires, the
+-      // retry recomputes eligibility and downgrades to append/no-op. That is
+-      // intentional: this message was already appended (or will be appended)
+-      // to the session, so the newer execution sees it — the same conflation
+-      // that happens when two mentions arrive seconds apart on a healthy
+-      // system. The thread is never left silent in that case.
++      // A retry can find a newer renderer. Core still owns placement under
++      // the original message ID, even if history already includes this text.
+       if (scheduleHandoffRetry(thread, message, input, error, trace)) {
+         recordForward(input.mode, 'retry_scheduled', traceStartedAtMs)
+         return input.pendingTurn ? 'deferred' : undefined
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 1fa986bcdfff5f2e073614e19dd1001c2a723232..f60907dcb8c350b9aafc0eb7e7fd4d8805a807be 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -6884,6 +6884,31 @@ describe('slackbotv2', () => {
+       expect(codexApi.executes).toHaveLength(0)
+     }, 12000)
+ 
++    it('submits a live mention backfilled by a different running turn', async () => {
++      const state = createMemoryState()
++      bot = createTestBot({ state, ...nanocode })
++      const parent = await postUserMessage('Unrelated earlier message.')
++      const key = threadKey(parent.ts)
++      const text = `<@${BOT_USER_ID}> change the amount`
++      const mention = await postUserMessage(text, parent.ts)
++      await state.set(`thread-state:${key}`, { forwardedMessageIds: [mention.ts], activeExecution: true })
++      codexApi.nextAppendSteering = { status: 'delivery_unknown', reason: 'target_ended', steer_id: 'exe-lost' }
++      const redelivery = await deliverEvent({
++        type: 'app_mention', user: USER_ID, channel: CHANNEL_ID, team: TEAM_ID,
++        ts: mention.ts, thread_ts: parent.ts, text
++      })
++      await redelivery.finished()
++      expect(await bot.drain(3000)).toBe(0)
++      expect(codexApi.appends.flatMap(request => request.body.messages)
++        .filter(message => message.client_message_id === mention.ts)).toHaveLength(1)
++      expect(codexApi.executes).toHaveLength(0)
++      expect(slackApi.calls.find(call => call.method === 'chat.postEphemeral')?.body)
++        .toMatchObject({ user: USER_ID, text: expect.stringContaining("couldn't confirm") })
++      expect(await state.get(`thread-state:${key}`)).toMatchObject({
++        activeExecution: true, executedMessageIds: [mention.ts]
++      })
++    })
++
+     it('privately reports an unresolved placement without starting another execution', async () => {
+       bot = createTestBot(nanocode)
+       const parent = await postUserMessage('The original task has ended.')
+diff --git a/services/slackbotv2/test/live-company-context.test.ts b/services/slackbotv2/test/live-company-context.test.ts
+index 01b1f6047addd1624247629a0075fabe68e25370..1c560eaf73a60559d34f17902f7a50a9bd68c9a1 100644
+--- a/services/slackbotv2/test/live-company-context.test.ts
++++ b/services/slackbotv2/test/live-company-context.test.ts
+@@ -244,7 +244,7 @@ test.skipIf(!databaseUrl)('writes stuck on a table lock fail fast and leave the
+     expect(rows).toEqual([{ message_ts: '1792186000.000018', text: posted.text }])
+   } finally {
+     await Promise.all([locker.end(), live.end(), main.end()])
+-    await admin.query(`DROP DATABASE ${name} WITH (FORCE)`)
++    await admin.query(`DROP DATABASE ${name}`)
+     await admin.end()
+   }
+ }, 20_000)

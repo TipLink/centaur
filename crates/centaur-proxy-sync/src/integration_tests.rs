@@ -1236,7 +1236,6 @@ async fn approved_account_rechecks_only_the_chosen_credential() {
             &centaur_console_db::oid("prn", actor),
             "one",
             grants[0]["binding"].as_str().unwrap(),
-            None,
             i64::MAX,
             now(),
         )
@@ -1346,21 +1345,27 @@ async fn a_read_pass_only_reaches_slack_history() {
     let owner = centaur_console_db::oid("prn", actor);
     let pass = |binding: &str| {
         f.turn_signer
-            .sign_read_pass(
-                "api:acl:p:chat",
-                &owner,
-                "one",
-                binding,
-                None,
-                i64::MAX,
-                now(),
-            )
+            .sign_read_pass("api:acl:p:chat", &owner, "one", binding, i64::MAX, now())
             .unwrap()
     };
     let fetch = async |token: &str| {
         f.codemode(Some(CODEMODE_SYNC_TOKEN), Some(token), json!({}))
             .await
     };
+    for (thread, channel) in [
+        ("api:acl:s:chat", None),
+        ("api:acl:s:chat", Some("partner-x")),
+        ("api:acl:p:chat", Some("partner-x")),
+        ("slack:D123:1.2", None),
+    ] {
+        let legacy = f
+            .turn_signer
+            .sign_legacy_read_pass(thread, &owner, "old", binding, channel, i64::MAX, now())
+            .unwrap();
+        let (status, response) = fetch(&legacy).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{thread} {channel:?}");
+        assert!(response.get("secrets").is_none());
+    }
     let (status, body) = fetch(&pass(binding)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["secrets"].as_array().unwrap().len(), 1);

@@ -1,0 +1,132 @@
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 1912a40dd6fc6af2fc34121a0925adf7ca0c4009..6638a5e196ea5e8fccacff07760879890f91e9aa 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -978,6 +978,10 @@ async fn follow(
+     let thread_key = &thread.key;
+     let mut projector =
+         Projector::resume(&current.session_id, thread_key, current.thread_announced);
++    // Readers cannot infer the end of replay from a pause or from public IDs:
++    // private rows advance the log too. Capture the frontier once per connection.
++    let mut replay_through = Some(*current.wake.borrow());
++    let replay_complete = || Event::default().event("session.replay_complete").data("{}");
+     loop {
+         let Page {
+             events,
+@@ -1003,6 +1007,11 @@ async fn follow(
+                     continue;
+                 }
+                 let done = execution_id.is_some() && event.terminal;
++                // A scoped stream closes here even when the room has more pages.
++                if done && replay_through.is_some() && sender.send(replay_complete()).await.is_err()
++                {
++                    return;
++                }
+                 if sender.send(sse(&event)).await.is_err() {
+                     return;
+                 }
+@@ -1011,6 +1020,12 @@ async fn follow(
+                 }
+             }
+         }
++        if replay_through.is_some_and(|through| !has_more || next_cursor >= through) {
++            replay_through = None;
++            if sender.send(replay_complete()).await.is_err() {
++                return;
++            }
++        }
+         if !has_more {
+             tokio::select! {
+                 changed = wake.changed() => {
+@@ -2490,7 +2505,22 @@ pub(crate) mod tests {
+         events_after(brain, thread, execution_id, 0).await
+     }
+ 
++    const REPLAY_COMPLETE: &str = "event: session.replay_complete\ndata: {}\n\n";
++
+     async fn events_after(brain: &Brain, thread: &str, execution_id: &str, cursor: u64) -> String {
++        // Compare the durable frames. The replay boundary belongs to this
++        // connection only, and differs between live delivery and reconnect.
++        connection_events(brain, thread, execution_id, cursor)
++            .await
++            .replace(REPLAY_COMPLETE, "")
++    }
++
++    async fn connection_events(
++        brain: &Brain,
++        thread: &str,
++        execution_id: &str,
++        cursor: u64,
++    ) -> String {
+         tokio::time::timeout(
+             Duration::from_secs(60),
+             brain
+@@ -3068,6 +3098,46 @@ pub(crate) mod tests {
+         );
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn replay_complete_marks_a_snapshot_without_advancing_the_event_cursor() {
++        let (brain, _, _) = brain_with_cells(None).await;
++        let thread = "slack:T:C:replay";
++        let (token, _) = brain.token(thread, now());
++        assert_eq!(brain.submit(thread, "exe_1", Some(&token)).await.0, 200);
++        let _ = events(&brain, thread, "exe_1").await;
++
++        // Reopening a finished execution puts the marker before its final frame.
++        let scoped = connection_events(&brain, thread, "exe_1", 0).await;
++        let marker = REPLAY_COMPLETE;
++        assert_eq!(scoped.matches(marker).count(), 1);
++        let (before, after) = scoped.split_once(marker).unwrap();
++        assert!(before.ends_with("\n\n"));
++        assert!(before.contains("event: session.execution_started"));
++        assert!(after.contains("event: session.execution_completed"));
++
++        // A room reaches the same boundary after projecting its history, then tails.
++        let mut response = brain
++            .client
++            .get(format!("{}/v1/threads/{thread}/events", brain.url))
++            .header(AUTHORIZATION, brain.auth_header(thread))
++            .send()
++            .await
++            .unwrap();
++        let mut bytes = Vec::new();
++        tokio::time::timeout(Duration::from_secs(20), async {
++            while !String::from_utf8_lossy(&bytes).contains(marker) {
++                bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
++            }
++        })
++        .await
++        .expect("a quiet room settles");
++        let room = String::from_utf8(bytes).unwrap();
++        assert_eq!(room.matches(marker).count(), 1);
++        let (history, _) = room.split_once(marker).unwrap();
++        assert!(history.contains("event: session.execution_completed"));
++        assert!(history.ends_with("\n\n"));
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn user_message_replays_once_with_only_public_fields() {
+         let (brain, _, _) = brain_with_cells(None).await;
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index eff7bdb74ddcc38419ef0e38420e237be765354e..0ebc7a0273cbc543e88f9b2b435dc8b76602e2a9 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -800,6 +800,9 @@ fn parse_events(
+     let filter = execution_id;
+     let frames = bytes
+         .eventsource()
++        // Replay completion is a per-connection control frame, not part of
++        // the durable event sequence consumed by workflows.
++        .filter(|frame| ready(!matches!(frame, Ok(f) if f.event == "session.replay_complete")))
+         .map(|frame| frame.map_err(|error| BrainError::Stream(error.to_string())));
+     let events = frames.map(move |frame| {
+         let frame = frame?;
+@@ -1234,6 +1237,7 @@ mod tests {
+         let base: i64 = 1_048_704;
+         let brain = FakeBrain::start().await;
+         brain.set_event_frames(vec![
++            "event: session.replay_complete\ndata: {}\n\n".to_owned(),
+             frame(
+                 base - 64,
+                 "session.user_message",

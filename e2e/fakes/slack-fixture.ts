@@ -45,4 +45,5 @@ export const USERS = [USER, USER_B, EXTERNAL_USER]
 export const CHANNEL = { id: 'CE2E00001', name: 'centaur-e2e' }
 /** A channel with slackbotv2 channel defaults, set in e2e/infra/values.yaml. */
 export const DEFAULTS_CHANNEL = { id: 'CE2E00002', name: 'centaur-e2e-defaults' }
-export const CHANNELS = [CHANNEL, DEFAULTS_CHANNEL]
+export const NATIVE_DEFAULTS_CHANNEL = { id: 'CE2E00003', name: 'centaur-e2e-native-defaults' }
+export const CHANNELS = [CHANNEL, DEFAULTS_CHANNEL, NATIVE_DEFAULTS_CHANNEL]

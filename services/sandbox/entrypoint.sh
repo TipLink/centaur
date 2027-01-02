@@ -6,8 +6,8 @@ FIREWALL_HOSTNAME="${FIREWALL_HOST:-firewall}"
 STATE_DIR="${CENTAUR_STATE_DIR:-$HOME_DIR/state}"
 
 # api-rs sets CENTAUR_WORKLOAD=workflow-host on sandboxes that only run
-# workflow_host.py. Agent turns a workflow starts get their own sandbox, so the
-# Codex, system prompt and GitHub credential steps below are skipped there.
+# workflow_host.py. It dispatches agent turns through the API. Headless
+# Claude jobs create their own private HOME and config for each invocation.
 AGENT_SETUP=1
 if [ "${CENTAUR_WORKLOAD:-}" = "workflow-host" ]; then
     AGENT_SETUP=0
@@ -58,23 +58,28 @@ if [ -n "${TOOL_DIRS:-}" ]; then
 fi
 
 if [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ]; then
-    mkdir -p "$STATE_DIR/workspace" "$STATE_DIR/uploads" "$STATE_DIR/branches" "$STATE_DIR/codex" "$STATE_DIR/claude" "$STATE_DIR/pi" "$STATE_DIR/omp"
-    rm -rf "$HOME_DIR/.codex" "$HOME_DIR/.claude" "$HOME_DIR/.pi" "$HOME_DIR/.omp" "$HOME_DIR/uploads" "$HOME_DIR/branches"
-    ln -s "$STATE_DIR/codex" "$HOME_DIR/.codex"
-    ln -s "$STATE_DIR/claude" "$HOME_DIR/.claude"
-    ln -s "$STATE_DIR/pi" "$HOME_DIR/.pi"
-    ln -s "$STATE_DIR/omp" "$HOME_DIR/.omp"
+    mkdir -p "$STATE_DIR/workspace" "$STATE_DIR/uploads" "$STATE_DIR/branches"
+    rm -rf "$HOME_DIR/uploads" "$HOME_DIR/branches"
     ln -s "$STATE_DIR/uploads" "$HOME_DIR/uploads"
     ln -s "$STATE_DIR/branches" "$HOME_DIR/branches"
+    if [ "$AGENT_SETUP" = "1" ]; then
+        mkdir -p "$STATE_DIR/claude" "$STATE_DIR/codex" "$STATE_DIR/pi" "$STATE_DIR/omp"
+        rm -rf "$HOME_DIR/.claude" "$HOME_DIR/.codex" "$HOME_DIR/.pi" "$HOME_DIR/.omp"
+        ln -s "$STATE_DIR/claude" "$HOME_DIR/.claude"
+        ln -s "$STATE_DIR/codex" "$HOME_DIR/.codex"
+        ln -s "$STATE_DIR/pi" "$HOME_DIR/.pi"
+        ln -s "$STATE_DIR/omp" "$HOME_DIR/.omp"
+    fi
     export CENTAUR_PERSISTENT_STATE=1
 fi
 
-mkdir -p "$HOME_DIR/.config/amp" "$HOME_DIR/.pi/agent"
+if [ "$AGENT_SETUP" = "1" ]; then
+    mkdir -p "$HOME_DIR/.config/amp" "$HOME_DIR/.pi/agent"
 
-# Pi: declare Gemini models newer than Pi's bundled catalog. The `google`
-# provider reads GEMINI_API_KEY, an iron-proxy placeholder in the sandbox.
-# Keep the IDs in sync with MODELS in crates/harness-server/src/pi.rs.
-cat > "$HOME_DIR/.pi/agent/models.json" <<'EOF'
+    # Pi: declare Gemini models newer than Pi's bundled catalog. The `google`
+    # provider reads GEMINI_API_KEY, an iron-proxy placeholder in the sandbox.
+    # Keep the IDs in sync with MODELS in crates/harness-server/src/pi.rs.
+    cat > "$HOME_DIR/.pi/agent/models.json" <<'EOF'
 {
   "providers": {
     "google": {
@@ -118,14 +123,14 @@ cat > "$HOME_DIR/.pi/agent/models.json" <<'EOF'
 }
 EOF
 
-# ── Write harness configs (no MCP — adds ~10s startup overhead) ───────────────
-cat > "$HOME_DIR/.config/amp/settings.json" <<EOF
+    cat > "$HOME_DIR/.config/amp/settings.json" <<EOF
 {
   "amp.experimental.compaction": 95,
   "amp.proxy": "http://${FIREWALL_HOSTNAME}:8080",
   "amp.git.commit.coauthor.enabled": false
 }
 EOF
+fi
 
 # ── Mock Google ADC for sandbox-only SDK initialization ─────────────────────
 # Some Google client libraries refuse to initialize without ADC, even when the
@@ -181,19 +186,21 @@ fi
 #     installed and the api-key login step is skipped so iron-proxy can
 #     inject the brokered Bearer + chatgpt-account-id headers.
 CODEX_AUTH_MODE="${CODEX_AUTH_MODE:-api_key}"
-mkdir -p "$HOME_DIR/.codex"
-if [ "$CODEX_AUTH_MODE" = "access_token" ] && [ -f /etc/centaur/codex-auth.default.json ]; then
-    cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
-    chmod 600 "$HOME_DIR/.codex/auth.json"
-    seed-hermes-codex-auth "$HOME_DIR/.codex/auth.json" "$HOME_DIR/.hermes/auth.json"
-elif [ ! -f "$HOME_DIR/.codex/auth.json" ] && [ -f /etc/centaur/codex-auth.default.json ]; then
-    cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
-    chmod 600 "$HOME_DIR/.codex/auth.json"
-fi
 HARNESS_CONFIG_DIR="${CENTAUR_HARNESS_CONFIG_DIR:-$HOME_DIR/harness}"
-if [ "$AGENT_SETUP" = "0" ]; then
-    :
-elif [ -f "$HARNESS_CONFIG_DIR/codex/config.toml" ]; then
+if [ "$AGENT_SETUP" = "1" ]; then
+    mkdir -p "$HOME_DIR/.codex"
+    if [ -f /etc/centaur/codex-auth.default.json ] \
+            && { [ "$CODEX_AUTH_MODE" = "access_token" ] || [ ! -f "$HOME_DIR/.codex/auth.json" ]; }; then
+        cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
+        chmod 600 "$HOME_DIR/.codex/auth.json"
+        if [ "$CODEX_AUTH_MODE" = "access_token" ]; then
+            seed-hermes-codex-auth "$HOME_DIR/.codex/auth.json" "$HOME_DIR/.hermes/auth.json"
+        fi
+    fi
+    if [ ! -f "$HARNESS_CONFIG_DIR/codex/config.toml" ]; then
+        echo "missing Codex harness config: $HARNESS_CONFIG_DIR/codex/config.toml" >&2
+        exit 1
+    fi
     cp "$HARNESS_CONFIG_DIR/codex/config.toml" "$HOME_DIR/.codex/config.toml"
     CODEX_CONFIG_PATH="$HOME_DIR/.codex/config.toml" python3 - <<'PYEOF'
 from pathlib import Path
@@ -362,23 +369,19 @@ PYEOF
     # Optional enrichment: never block sandbox startup on the model catalog.
     configure-codex-models "$HOME_DIR/.codex/config.toml" \
         || echo "configure-codex-models failed; using Codex's bundled model catalog" >&2
-else
-    echo "missing Codex harness config: $HARNESS_CONFIG_DIR/codex/config.toml" >&2
-    exit 1
-fi
 
-# ── Claude Code settings ────────────────────────────────────────────────────
-mkdir -p "$HOME_DIR/.claude"
-if [ -f "$HARNESS_CONFIG_DIR/claude/settings.json" ]; then
-    cp "$HARNESS_CONFIG_DIR/claude/settings.json" "$HOME_DIR/.claude/settings.json"
-fi
+    # ── Claude Code settings ────────────────────────────────────────────────────
+    mkdir -p "$HOME_DIR/.claude"
+    if [ -f "$HARNESS_CONFIG_DIR/claude/settings.json" ]; then
+        cp "$HARNESS_CONFIG_DIR/claude/settings.json" "$HOME_DIR/.claude/settings.json"
+    fi
 
-# CLAUDE_SETTINGS_OVERLAY: deep-merge an operator-supplied JSON fragment over the
-# baked settings.json (symmetric to CODEX_CONFIG_OVERLAY), so a deployment can
-# configure Claude Code via sandbox.extraEnv without forking the image. Unset is
-# a no-op; invalid JSON is ignored.
-if [ -n "${CLAUDE_SETTINGS_OVERLAY:-}" ]; then
-    CLAUDE_SETTINGS_PATH="$HOME_DIR/.claude/settings.json" python3 - <<'PYEOF'
+    # CLAUDE_SETTINGS_OVERLAY: deep-merge an operator-supplied JSON fragment over the
+    # baked settings.json (symmetric to CODEX_CONFIG_OVERLAY), so a deployment can
+    # configure Claude Code via sandbox.extraEnv without forking the image. Unset is
+    # a no-op; invalid JSON is ignored.
+    if [ -n "${CLAUDE_SETTINGS_OVERLAY:-}" ]; then
+        CLAUDE_SETTINGS_PATH="$HOME_DIR/.claude/settings.json" python3 - <<'PYEOF'
 import json
 import os
 import sys
@@ -404,6 +407,7 @@ def _deep_merge(b, o):
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(json.dumps(_deep_merge(base, overlay), indent=2) + "\n")
 PYEOF
+    fi
 fi
 
 # CLAUDE_CODE_AUTH_MODE selects how Claude Code authenticates with the upstream
@@ -423,7 +427,7 @@ case "$CLAUDE_CODE_AUTH_MODE" in
         ;;
     access_token)
         unset ANTHROPIC_API_KEY
-        if [ -f /etc/centaur/claude-credentials.default.json ]; then
+        if [ "$AGENT_SETUP" = "1" ] && [ -f /etc/centaur/claude-credentials.default.json ]; then
             cp /etc/centaur/claude-credentials.default.json "$HOME_DIR/.claude/.credentials.json"
             chmod 600 "$HOME_DIR/.claude/.credentials.json"
         fi

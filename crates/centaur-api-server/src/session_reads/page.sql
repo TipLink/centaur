@@ -2,6 +2,17 @@ SELECT p.last_event_id,p.thread_key,p.title,p.created_at,p.channel,p.owner,p.las
        p.is_owner,p.is_participant,p.is_mentioned,
        CASE WHEN active THEN execution_id END active_execution_id,
        CASE WHEN active THEN turn_owner END active_turn_owner,
+       -- Return the original input only to the app that submitted it. A
+       -- promoted steer carries the stored row ID rather than the client ID.
+       CASE WHEN active AND p.harness_type='nanocode' THEN (
+           SELECT m.client_message_id
+           FROM brain b JOIN session_messages m ON m.thread_key=b.thread_key
+           WHERE b.thread_key=p.thread_key AND b.request_id=p.execution_id
+             AND b.metadata#>>'{caller,ApiClient}'=split_part($2,':',2)
+             AND m.metadata->>'api_client_id'=split_part($2,':',2) AND m.role='user'
+             AND CASE WHEN b.metadata ? 'steer_target' THEN m.message_id ELSE m.client_message_id END
+                 = b.metadata#>>'{public_input,payload,client_user_message_id}'
+       ) END active_client_message_id,
        CASE WHEN active AND p.harness_type<>'nanocode' AND EXISTS (
              SELECT FROM session_user_input_requests r WHERE r.thread_key=p.thread_key
                AND r.execution_id=p.execution_id AND r.status='pending') THEN 'waiting_input'

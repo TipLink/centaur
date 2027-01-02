@@ -206,8 +206,17 @@ impl SessionPrincipalAdmission {
     }
 }
 
+// Assigned in-process, never derived from a request, principal, or thread name.
+// Workflow hosts can still execute registered jobs with their original harness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionCaller {
+    Host,
+    Interactive,
+}
+
 #[derive(Clone)]
 pub struct SessionRuntime {
+    caller: SessionCaller,
     workflow_only_principals: Arc<DashSet<String>>,
     store: PgSessionStore,
     sandbox_runtime: SandboxRuntime,
@@ -227,8 +236,7 @@ pub struct SessionRuntime {
     /// Whether `nanocode` turns also get a hands token, signed with the same
     /// key for the `centaur-hands` audience. Set when hands are enabled.
     hands_tokens: bool,
-    /// The deployment's custom system prompt for `nanocode` turns. Without
-    /// it, the brain applies only its built-in prompt.
+    /// Source of the deployment, skill and bot instructions for `nanocode` turns.
     system_prompts: Option<Arc<dyn SystemPromptSource>>,
     warm_pools: Option<WarmPools>,
     personas: Option<Arc<PersonaRegistry>>,
@@ -510,7 +518,7 @@ impl HarnessSelection {
     ) -> Self {
         match harness_type {
             Some(harness) => Self::Explicit(harness),
-            None => Self::Default(default_harness_type.unwrap_or(HarnessType::Codex)),
+            None => Self::Default(default_harness_type.unwrap_or(HarnessType::Nanocode)),
         }
     }
 
@@ -621,6 +629,9 @@ pub enum SteeringStatus {
 pub enum SteeringReason {
     /// The turn ended first, so `execution_id` is the message's own turn.
     MissedTurn,
+    /// This is a replay of a steer whose original target has ended. Follow
+    /// the input ID, but never start rendering the parent's answer again.
+    TargetEnded,
     /// The turn can use access that is not the sender's.
     PrivateTurn,
 }
@@ -641,6 +652,26 @@ pub struct SteeringOutcome {
     pub steer_id: Option<String>,
 }
 
+impl SteeringOutcome {
+    fn unconfirmed(reason: Option<SteeringReason>) -> Self {
+        Self {
+            status: SteeringStatus::DeliveryUnknown,
+            reason,
+            ..Self::idle()
+        }
+    }
+
+    fn idle() -> Self {
+        Self {
+            status: SteeringStatus::NoActiveExecution,
+            execution_id: None,
+            started_by_api_client: false,
+            reason: None,
+            steer_id: None,
+        }
+    }
+}
+
 /// Request-scoped proof. The two roles are independent, and neither sets
 /// the signed requester on a shared turn.
 #[derive(Clone, Copy)]
@@ -654,7 +685,7 @@ pub struct SteerProof<'a> {
 #[derive(Clone, Debug)]
 pub struct AppendMessagesOutcome {
     pub message_ids: Vec<String>,
-    /// `None` when the append inserted no new user message to steer with.
+    /// A new steering decision or the original receipt of a repeated message.
     pub steering: Option<SteeringOutcome>,
 }
 
@@ -834,6 +865,7 @@ impl SessionRuntime {
         Self {
             store,
             sandbox_runtime,
+            caller: SessionCaller::Host,
             workflow_only_principals: Arc::new(DashSet::new()),
             sandbox_pipes: Arc::new(DashMap::new()),
             sandbox_pipe_open_locks: Arc::new(DashMap::new()),
@@ -900,7 +932,19 @@ impl SessionRuntime {
         self
     }
 
-    fn admit_harness(&self, harness: &HarnessType) -> Result<(), SessionRuntimeError> {
+    /// Narrow this handle before giving it to interactive callers. Other
+    /// handles, including the workflow engine's, keep their original scope.
+    pub fn into_interactive(mut self) -> Self {
+        self.caller = SessionCaller::Interactive;
+        self
+    }
+
+    pub fn admit_harness(&self, harness: &HarnessType) -> Result<(), SessionRuntimeError> {
+        if self.caller == SessionCaller::Interactive && *harness != HarnessType::Nanocode {
+            return Err(SessionRuntimeError::BadRequest(
+                "interactive sessions require nanocode. Start a new thread.".to_owned(),
+            ));
+        }
         harness_admission(harness, self.brain.as_deref())
     }
 
@@ -935,8 +979,8 @@ impl SessionRuntime {
         Ok(())
     }
 
-    /// Personal threads carry the owner's direct grants, even when this
-    /// speaker would get no supplemental requester credentials.
+    /// A person's primary grants belong only in their own thread, even
+    /// when no supplemental requester credentials are present.
     async fn check_personal_owner<'a>(
         &self,
         session: &Session,
@@ -945,6 +989,16 @@ impl SessionRuntime {
         let Some(id) = session.iron_control_principal.as_deref() else {
             return Ok(());
         };
+        // A shared model must never use a person's grants as its primary identity,
+        // even if the person who created the room is the first speaker.
+        if session.thread_key.is_shared_room() {
+            let principal = self.iron_control.get_principal(id).await?;
+            return if matches!(principal.kind.as_str(), "user" | "external_slack_user") {
+                Err(SessionRuntimeError::ForeignRequester)
+            } else {
+                Ok(())
+            };
+        }
         let mut owner = None;
         for speaker in metadata {
             if !has_speaker(speaker) {
@@ -1078,8 +1132,8 @@ impl SessionRuntime {
         self
     }
 
-    /// The deployment's default harness (`SESSION_SANDBOX_HARNESS`), for
-    /// callers that create sessions without naming a harness.
+    /// Workflows, Code Mode and tool catalogs use the sandbox configuration.
+    /// The interactive session default is set by `HarnessSelection::from_request`.
     pub fn default_harness(&self) -> HarnessType {
         self.sandbox_runtime
             .default_harness
@@ -1168,19 +1222,18 @@ impl SessionRuntime {
         Ok(self.brain_client()?.account_choices(key, viewer).await?)
     }
 
-    /// Sign the pass one turn needs to read Slack as `owner`. A steer never
-    /// gets one.
+    /// Sign the pass one personal-chat turn needs to read Slack as `owner`. A
+    /// steer never gets one.
     pub fn sign_read_pass(
         &self,
         key: &ThreadKey,
         owner: &str,
         binding: &str,
-        channel: Option<&str>,
         until: i64,
     ) -> Result<String, SessionRuntimeError> {
         Ok(self
             .brain_client()?
-            .sign_read_pass(key, owner, binding, channel, until)?)
+            .sign_read_pass(key, owner, binding, until)?)
     }
 
     fn brain_client(&self) -> Result<&BrainClient, SessionRuntimeError> {
@@ -1655,10 +1708,12 @@ impl SessionRuntime {
             Some(foreign_id) => Some(foreign_id.trim()),
             None => None,
         };
-        if let HarnessSelection::Explicit(requested) = &harness_selection {
-            self.admit_harness(requested)?;
-        }
         let requested_harness = harness_selection.harness();
+        if self.caller == SessionCaller::Interactive
+            || matches!(harness_selection, HarnessSelection::Explicit(_))
+        {
+            self.admit_harness(requested_harness)?;
+        }
         let span = info_span!(
             "centaur.api_rs.session.create_or_get",
             component = COMPONENT_SESSION_RUNTIME,
@@ -1771,7 +1826,8 @@ impl SessionRuntime {
             {
                 Ok(session) => session,
                 Err(SessionStoreError::HarnessConflict { existing, .. })
-                    if on_harness_conflict == HarnessConflictPolicy::Restart =>
+                    if self.caller == SessionCaller::Host
+                        && on_harness_conflict == HarnessConflictPolicy::Restart =>
                 {
                     let session = self
                         .restart_session_on_harness(thread_key, harness_type, &existing)
@@ -1924,6 +1980,11 @@ impl SessionRuntime {
             thread_key = %thread_key,
             message_count = messages.len(),
         );
+        let command = if self.caller == SessionCaller::Interactive {
+            single_live_input(messages)
+        } else {
+            None
+        };
         let result = async {
             if messages.is_empty() {
                 return Err(SessionRuntimeError::BadRequest(
@@ -1937,15 +1998,41 @@ impl SessionRuntime {
                 message_count = messages.len(),
                 "appending session messages"
             );
-            let session = if messages.iter().any(|m| m.role == MessageRole::User) {
+            let user_message = messages.iter().any(|m| m.role == MessageRole::User);
+            let session = if user_message || self.caller == SessionCaller::Interactive {
                 let session = self.store.get_session(thread_key).await?;
-                self.check_personal_owner(&session, user_metadata(messages))
-                    .await?;
-                Some(session)
+                if user_message {
+                    self.check_personal_owner(&session, user_metadata(messages))
+                        .await?;
+                }
+                self.admit_harness(&session.harness_type)?;
+                user_message.then_some(session)
             } else {
                 None
             };
-            let appended = self.store.append_messages(thread_key, messages).await?;
+            // Reject an old shared history before recording any new user
+            // input. Reuse this snapshot to target exactly the turn seen.
+            let target = if let Some(brain) = session.as_ref().and_then(|s| self.nanocode_brain(s))
+            {
+                let status = match brain.thread_status(thread_key).await {
+                    // A live command needs a known target before saving it.
+                    Err(error) if command.is_some() || matches!(error, BrainError::Retired) => {
+                        return Err(error.into());
+                    }
+                    status => status,
+                };
+                Some((brain, status))
+            } else {
+                None
+            };
+            let observed = match (command, &target) {
+                (Some((_, id)), Some((_, Ok(status)))) => Some((id, json!(status.running))),
+                _ => None,
+            };
+            let appended = self
+                .store
+                .append_messages(thread_key, messages, observed)
+                .await?;
             if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -1963,12 +2050,12 @@ impl SessionRuntime {
                 message_id_count = appended.len(),
                 "session messages appended"
             );
-            Ok((session, appended))
+            Ok((session, target, appended))
         }
         .instrument(span)
         .await;
 
-        let (session, appended) = match result {
+        let (session, target, appended) = match result {
             Ok(outcome) => outcome,
             Err(error) => {
                 error!(
@@ -1982,13 +2069,67 @@ impl SessionRuntime {
                 return Err(error);
             }
         };
-        let steering = match session {
-            Some(session) => {
-                self.forward_messages_to_active_execution(&session, messages, &appended, proof)
-                    .await
+        // Session storage and Brain commit independently. A duplicate row
+        // proves only that we saved the text. Only Brain knows its placement.
+        let keyed = match (command, &target) {
+            (Some((i, client_id)), Some(_)) => {
+                let scope = brain::caller_idempotency_key(
+                    Some(&messages[i].metadata),
+                    Some(client_id.to_owned()),
+                );
+                Some(KeyedInput {
+                    id: brain::request_id(thread_key, scope.as_deref()),
+                    client_id,
+                    row: &appended[i],
+                })
             }
-            None => None,
+            _ => None,
         };
+        let mut target = target;
+        let mut steering = None;
+        if let (Some((brain, status)), Some(input)) = (&mut target, &keyed)
+            && !input.row.inserted
+        {
+            if !input.row.same_input {
+                return Err(SessionRuntimeError::BadRequest(
+                    "client message id already used for another input".into(),
+                ));
+            }
+            let fresh = brain.status_for_input(thread_key, Some(&input.id)).await?;
+            // A recorded placement always wins, even after the target ends.
+            steering = input
+                .placement(&fresh)?
+                .or_else(|| input.unsubmitted(&fresh));
+            *status = Ok(fresh);
+        }
+        if steering.is_none()
+            && let Some(session) = session
+        {
+            let brain = target.as_ref().map(|(brain, _)| Arc::clone(brain));
+            steering = self
+                .forward_messages_to_active_execution(
+                    &session,
+                    target,
+                    messages,
+                    &appended,
+                    proof,
+                    keyed.as_ref().map(|input| input.id.clone()),
+                )
+                .await;
+            // A lost response is not a rejection. Ask for the placement,
+            // never issue another command or start an unrelated execution.
+            if let (Some(brain), Some(input), Some(outcome)) = (brain, keyed, &mut steering)
+                && outcome.status == SteeringStatus::DeliveryUnknown
+            {
+                if let Ok(fresh) = brain.status_for_input(thread_key, Some(&input.id)).await
+                    && let Some(placed) = input.placement(&fresh)?
+                {
+                    *outcome = placed;
+                } else {
+                    outcome.steer_id = Some(input.id);
+                }
+            }
+        }
         self.spawn_session_title_generation(thread_key);
         Ok(AppendMessagesOutcome {
             message_ids: appended.into_iter().map(|row| row.message_id).collect(),
@@ -2367,8 +2508,8 @@ impl SessionRuntime {
             );
             let session = self.store.get_session(thread_key).await?;
             // A fresh execution must be admitted before its execution row is
-            // created. Replayed (already-persisted) executions are checked by
-            // `ensure_session_sandbox` so they fail durably instead of looping.
+            // created. Replays are checked after the atomic claim so a refused
+            // execution fails durably instead of looping.
             if persisted_execution_id.is_none() {
                 self.admit_harness(&session.harness_type)?;
                 self.check_personal_owner(&session, metadata.iter()).await?;
@@ -2503,6 +2644,17 @@ impl SessionRuntime {
                     return Err(error);
                 }
             };
+            // Brain never queues a sandbox execution. A stale persisted row
+            // cannot become a Brain turn, even if the session changed meanwhile.
+            if session.harness_type == HarnessType::Nanocode
+                || self.caller == SessionCaller::Interactive
+            {
+                let error = SessionRuntimeError::BadRequest(
+                    "interactive sessions cannot resume sandbox executions".to_owned(),
+                );
+                self.record_execution_failure(thread_key, &execution.execution_id, &error).await;
+                return Err(error);
+            }
             // A replay already owns a durable row. Fail it here so a refused
             // request cannot stay queued for the next recovery pass.
             if persisted_execution_id.is_some()
@@ -2605,7 +2757,7 @@ impl SessionRuntime {
                     existing_sandbox_id: session.sandbox_id.as_deref(),
                     existing_sandbox_capabilities: session.sandbox_capabilities.as_ref(),
                     iron_control_principal: session.iron_control_principal.as_deref(),
-                    requester_principal: requester_principal_id.as_deref(),
+                    requester_principal: requester_principal_id.as_deref().filter(|_| !thread_key.is_shared_room()),
                     proxy_labels: &session.proxy_labels,
                     desired_capabilities: &desired_capabilities,
                     execution_id: &execution.execution_id,
@@ -2873,22 +3025,24 @@ impl SessionRuntime {
             brain_dm_fallback_principal(thread_key, session, resolved_bot.as_ref());
         let (decision, grant_and_prompt) =
             tokio::join!(self.route_brain_turn(thread_key, &input_line), async {
+                let speaker = self
+                    .resolve_requester_principal(thread_key, input.metadata.as_ref())
+                    .await;
                 let grant = self
                     .brain_tool_token(
                         thread_key,
                         session,
                         &request_id,
-                        input.metadata.as_ref(),
+                        speaker.clone(),
                         fallback_principal,
-                        session.as_of.as_deref(),
+                        None,
                     )
                     .await;
-                // A verified person's turn never runs without that person.
-                if is_delegated(input.metadata.as_ref())
-                    && grant.as_ref().is_none_or(|(_, g)| g.requester.is_none())
-                {
+                // Authentication and tool authority are independent. A delegated
+                // request still needs a verified speaker and a signed room grant.
+                if is_delegated(input.metadata.as_ref()) && (speaker.is_none() || grant.is_none()) {
                     return Err(SessionRuntimeError::from(BrainError::Auth(
-                        "missing signed requester grant".to_owned(),
+                        "missing verified speaker or signed grant".to_owned(),
                     )));
                 }
                 // A missing grant would silently open a session without its cutoff.
@@ -2899,16 +3053,16 @@ impl SessionRuntime {
                 }
                 let system_prompt = self
                     .brain_system_prompt(
-                        thread_key,
+                        session,
                         grant.as_ref().map(|(_, grant)| grant),
                         resolved_bot
                             .as_ref()
                             .and_then(|(b, _)| b.system_prompt.as_deref()),
                     )
                     .await?;
-                Ok((grant, system_prompt))
+                Ok((grant, system_prompt, speaker))
             });
-        let (grant, system_prompt) = grant_and_prompt?;
+        let (grant, system_prompt, speaker) = grant_and_prompt?;
         if let Some(decision) = decision {
             let routed = input_line_with_pins(
                 serde_json::to_string(&input_line).unwrap_or_else(|_| line.clone()),
@@ -2957,13 +3111,15 @@ impl SessionRuntime {
             .map(str::to_owned);
         let traceparent = centaur_telemetry::traceparent_for_span(&tracing::Span::current());
         let mut metadata = input.metadata;
-        if let Some(fields) = metadata.as_mut()
-            && fields["slackbot_human"] == true
-        {
-            let requester = grant
-                .as_ref()
-                .and_then(|(_, grant)| grant.requester.as_deref());
-            fields["turn_speaker"] = json!(self.slack_speaker(thread_key, fields, requester).await);
+        if let Some(fields) = metadata.as_mut() {
+            if fields["slackbot_human"] == true {
+                fields["turn_speaker"] = json!(
+                    self.slack_speaker(thread_key, fields, speaker.as_deref())
+                        .await
+                );
+            } else if thread_key.is_shared_room() && is_delegated(Some(fields)) {
+                fields["turn_speaker"] = json!(speaker);
+            }
         }
         let submitted = brain
             .submit_turn(
@@ -3133,18 +3289,29 @@ impl SessionRuntime {
         }
     }
 
-    /// The custom system prompt for one `nanocode` turn, or `None` when there
-    /// is no source and nothing is set. It is, separated by rules: the listed
-    /// Console skills (see [`Self::brain_prompt_skills`]), the deployment-wide
-    /// prompt, and for named bot sessions the bot's prompt.
+    /// Brain pins this prompt on the first turn. Recheck the stored persona
+    /// against the principal's current access on every submission, just as
+    /// when attaching it to a sandbox. Never accept prompt text from a turn.
     async fn brain_system_prompt(
         &self,
-        thread_key: &ThreadKey,
+        session: &Session,
         grant: Option<&TurnGrant>,
         bot_prompt: Option<&str>,
     ) -> Result<Option<String>, SessionRuntimeError> {
+        let thread_key = &session.thread_key;
+        let persona_prompt = if let Some(id) = session.persona_id.as_deref() {
+            let principal = session.iron_control_principal.as_deref().ok_or_else(|| {
+                SessionRuntimeError::SystemPrompt("persona requires a session principal".into())
+            })?;
+            let capabilities = self.resolve_sandbox_capabilities(Some(principal)).await?;
+            self.resolve_stored_persona(Some(id), &capabilities)?
+                .map(|persona| persona.prompt)
+                .filter(|prompt| !prompt.trim().is_empty())
+        } else {
+            None
+        };
         let Some(source) = self.system_prompts.as_ref() else {
-            return Ok(None);
+            return Ok(persona_prompt);
         };
         let deployment_prompt = match source.system_prompt().await {
             Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
@@ -3167,7 +3334,7 @@ impl SessionRuntime {
             Some(grant) => self.brain_prompt_skills(thread_key, source, grant).await,
             None => None,
         };
-        let parts: Vec<String> = [skills, deployment_prompt, bot_prompt]
+        let parts: Vec<String> = [skills, deployment_prompt, persona_prompt, bot_prompt]
             .into_iter()
             .flatten()
             .collect();
@@ -3203,67 +3370,9 @@ impl SessionRuntime {
         }
     }
 
-    /// The Code Mode turn token for one `nanocode` turn and the grant it
-    /// carries, or `None` when the turn gets no Code Mode tools: no signer is
-    /// configured, the session has no principal, or resolving its policy
-    /// failed (the turn then still runs, only without tools).
-    ///
-    /// The token names the session's principal, the requesting user's
-    /// principal (whose always-available OAuth credentials iron-proxy layers
-    /// on top), and the principal's tool filter. Steers mint their own in
-    /// [`Self::brain_steer_tokens`].
+    /// Starts, steers and question answers use the same grant calculation.
+    /// The caller verifies the speaker separately from the credentials here.
     async fn brain_tool_token(
-        &self,
-        thread_key: &ThreadKey,
-        session: &Session,
-        execution_id: &str,
-        metadata: Option<&Value>,
-        fallback_principal: Option<&str>,
-        as_of: Option<&str>,
-    ) -> Option<(String, TurnGrant)> {
-        self.codemode_token_signer.as_ref()?;
-        let principal = session
-            .iron_control_principal
-            .as_deref()
-            .map(str::trim)
-            .filter(|principal| !principal.is_empty())?;
-        let fallback_principal = fallback_principal
-            .map(str::trim)
-            .filter(|fb| !fb.is_empty() && *fb != principal);
-        let policy = match self
-            .resolve_tool_host_call_policy_with_fallback(principal, fallback_principal)
-            .await
-        {
-            Ok(policy) => policy,
-            Err(error) => {
-                warn!(
-                    component = COMPONENT_SESSION_RUNTIME,
-                    event = "session_brain_tool_policy_failed",
-                    thread_key = %thread_key,
-                    principal_id = principal,
-                    %error,
-                    "resolving the Code Mode tool policy failed; the turn runs without tools"
-                );
-                return None;
-            }
-        };
-        let requester = self.resolve_requester_principal(thread_key, metadata).await;
-        self.sign_brain_tool_token(
-            thread_key,
-            principal,
-            fallback_principal,
-            requester,
-            execution_id,
-            policy.tool_filter().clone(),
-            as_of,
-        )
-        .await
-    }
-
-    /// Mint a Code Mode turn token using an already-resolved requester principal.
-    /// Shared by `request_user_input` answer token refresh so refreshed tokens
-    /// preserve the exact requester principal without re-registering it.
-    async fn brain_tool_token_with_requester(
         &self,
         thread_key: &ThreadKey,
         session: &Session,
@@ -3322,6 +3431,7 @@ impl SessionRuntime {
         as_of: Option<&str>,
     ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
+        let requester = requester.filter(|_| !thread_key.is_shared_room());
         let private_hosts = match self
             .iron_control
             .private_credential_hosts(principal, fallback_principal, requester.as_deref())
@@ -3473,12 +3583,13 @@ impl SessionRuntime {
         &self,
         brain: &BrainClient,
         thread_key: &ThreadKey,
+        execution_id: Option<&str>,
         reason: &str,
         api_client_id: Option<&str>,
         requester: Option<&str>,
     ) -> Result<InterruptExecutionOutcome, SessionRuntimeError> {
         let interrupted = match brain
-            .interrupt(thread_key, reason, api_client_id, requester)
+            .interrupt(thread_key, execution_id, reason, api_client_id, requester)
             .await
         {
             Err(BrainError::Status {
@@ -3525,8 +3636,8 @@ impl SessionRuntime {
 
     /// The tokens a steer needs as a turn of its own, bound to its request id
     /// and already-resolved requester, and the same access signed again for
-    /// `running_id`, the turn it is meant to join. A teammate also brings the
-    /// room's own access for that turn, which names nobody. `Err` means that some access
+    /// `running_id`, the turn it is meant to join. In rooms both grants have
+    /// only the room's access. `Err` means that some access
     /// a new turn would get could not be minted. Without a signer or a session
     /// principal no turn gets any, so the steer needs none.
     #[allow(clippy::too_many_arguments)]
@@ -3538,7 +3649,6 @@ impl SessionRuntime {
         running_id: &str,
         requester: Option<String>,
         delegated: bool,
-        teammate: bool,
     ) -> Result<BrainSteerTokens, ()> {
         // A verified person's turn never runs without that person.
         if delegated && requester.is_none() {
@@ -3564,7 +3674,7 @@ impl SessionRuntime {
         // From here on every token is one a new turn would get, so a missing one
         // is a failure and never a reason to submit the steer with less.
         let (tool, tool_grant) = self
-            .brain_tool_token_with_requester(
+            .brain_tool_token(
                 thread_key,
                 session,
                 request_id,
@@ -3630,22 +3740,11 @@ impl SessionRuntime {
                 .map(|(token, _)| token)
                 .map_err(|error| warn!(%thread_key, %error, "signing a renewed token failed"))
         };
-        let room_tool = if teammate && tool_grant.requester.is_some() {
-            let grant = TurnGrant {
-                requester: None,
-                ..tool_grant.clone()
-            };
-            let hosts = private_hosts(&grant).await;
-            for_running_tool(&grant, hosts).ok()
-        } else {
-            None
-        };
         let running = json!({
             "execution_id": running_id,
             "tool_token": for_running_tool(&tool_grant, running_private_hosts)?,
             "bot_tool_token": bot.as_ref().map(|(_, grant)| for_running_bot(grant)).transpose()?,
             "hands_token": hands_token(running_id)?,
-            "room_tool_token": room_tool,
         });
         Ok(BrainSteerTokens {
             tool: Some(tool),
@@ -3675,14 +3774,15 @@ impl SessionRuntime {
     /// Fold appended user messages into the thread's running brain turn.
     async fn submit_brain_steer<'a>(
         &self,
-        brain: &BrainClient,
-        thread_key: &ThreadKey,
+        (brain, status): (&BrainClient, Result<ThreadStatus, BrainError>),
         session: &Session,
+        mut input_id: Option<String>,
         input_lines: Vec<String>,
         metadata: impl Iterator<Item = &'a Value>,
         proof: Option<SteerProof<'_>>,
     ) -> SteeringOutcome {
-        let status = match brain.thread_status(thread_key).await {
+        let thread_key = &session.thread_key;
+        let status = match status {
             Ok(status) => status,
             Err(error) => {
                 // Nothing was submitted, so no turn saw the messages.
@@ -3712,13 +3812,7 @@ impl SessionRuntime {
                 queued_turn_count = status.queued.len(),
                 "no running brain turn to steer; appended messages were stored only"
             );
-            return SteeringOutcome {
-                status: SteeringStatus::NoActiveExecution,
-                execution_id: None,
-                started_by_api_client: false,
-                reason: None,
-                steer_id: None,
-            };
+            return SteeringOutcome::idle();
         };
         let mut metadata = metadata.peekable();
         let first = metadata.peek().copied();
@@ -3791,7 +3885,11 @@ impl SessionRuntime {
                     public.insert("magnify_note".into(), note.clone());
                 }
             }
-            if let Some(id) = proof.and_then(|p| p.speaker) {
+            if let Some(id) = proof.and_then(|p| p.speaker).or_else(|| {
+                requester
+                    .as_deref()
+                    .filter(|_| delegated && thread_key.is_shared_room())
+            }) {
                 public.insert("turn_speaker".into(), json!(id));
             } else if let Some(first) = first
                 && let Some(id) = self
@@ -3803,7 +3901,7 @@ impl SessionRuntime {
             // The running turn can end or restart before it reads the steer,
             // which then runs as a turn of its own and needs its own tokens. If
             // the steer does join it, that turn needs its access renewed.
-            let request_id = brain::new_request_id();
+            let request_id = input_id.take().unwrap_or_else(brain::new_request_id);
             let Ok(tokens) = self
                 .brain_steer_tokens(
                     thread_key,
@@ -3812,7 +3910,6 @@ impl SessionRuntime {
                     &execution_id,
                     requester.clone(),
                     delegated,
-                    teammate,
                 )
                 .await
             else {
@@ -3832,6 +3929,7 @@ impl SessionRuntime {
                 };
             };
             // The Brain takes these out before it stores or replays anything.
+            public.insert("steer_execution_id".into(), json!(execution_id));
             if let Some(running) = tokens.running {
                 public.insert("running_turn_tokens".into(), running);
             }
@@ -3841,7 +3939,9 @@ impl SessionRuntime {
                     &request_id,
                     input_line,
                     true,
-                    requester.as_deref(),
+                    requester
+                        .as_deref()
+                        .filter(|_| !thread_key.is_shared_room()),
                     tokens.tool.as_deref(),
                     tokens.bot.as_deref(),
                     tokens.hands.as_deref(),
@@ -3872,13 +3972,12 @@ impl SessionRuntime {
                 }
                 Err(error) => {
                     if error.no_running_turn() {
-                        return SteeringOutcome {
-                            status: SteeringStatus::NoActiveExecution,
-                            execution_id: None,
-                            started_by_api_client: false,
-                            reason: None,
-                            steer_id: None,
-                        };
+                        return SteeringOutcome::idle();
+                    }
+                    if error.target_ended() {
+                        // A concurrent delivery might have reached the original
+                        // turn. Resolve its receipt without ever targeting the successor.
+                        return SteeringOutcome::unconfirmed(Some(SteeringReason::TargetEnded));
                     }
                     let status = if error.is_rejected() {
                         SteeringStatus::NotDelivered
@@ -4054,22 +4153,31 @@ impl SessionRuntime {
     async fn forward_messages_to_active_execution(
         &self,
         session: &Session,
+        target: Option<(Arc<BrainClient>, Result<ThreadStatus, BrainError>)>,
         messages: &[SessionMessageInput],
         appended: &[AppendedMessage],
         proof: Option<SteerProof<'_>>,
+        input_id: Option<String>,
     ) -> Option<SteeringOutcome> {
         let thread_key = &session.thread_key;
         let (input_lines, metadata, message_ids) =
-            steering_input_lines(thread_key, messages, appended);
+            steering_input_lines(thread_key, messages, appended, input_id.is_some());
         if input_lines.is_empty() {
             return None;
         }
 
         let metadata = metadata.into_iter();
-        if let Some(brain) = self.nanocode_brain(session) {
+        if let Some((brain, status)) = target {
             return Some(
-                self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata, proof)
-                    .await,
+                self.submit_brain_steer(
+                    (&brain, status),
+                    session,
+                    input_id,
+                    input_lines,
+                    metadata,
+                    proof,
+                )
+                .await,
             );
         }
 
@@ -4204,13 +4312,15 @@ impl SessionRuntime {
         })
     }
 
-    /// Stop the active turn. `api_client_id` limits an API client to its own
+    /// Stop the active turn. `execution_id` limits the stop to that turn, so it
+    /// never reaches a later one. `api_client_id` limits an API client to its own
     /// turns. `requester` is the metadata of the person asking: with a client ID
     /// they may stop only their own turn, and without one (Slack) any turn that
     /// an API client did not start. Operators pass neither.
     pub async fn interrupt_active_execution(
         &self,
         thread_key: &ThreadKey,
+        execution_id: Option<&str>,
         reason: &str,
         api_client_id: Option<&str>,
         requester: Option<&Value>,
@@ -4232,17 +4342,24 @@ impl SessionRuntime {
                 .interrupt_brain_turn(
                     &brain,
                     thread_key,
+                    execution_id,
                     reason,
                     api_client_id,
                     requester.as_deref(),
                 )
                 .await;
         }
-        let Some(execution) = self.store.active_execution_for_thread(thread_key).await? else {
-            return Ok(InterruptExecutionOutcome {
-                interrupted: false,
-                execution_id: None,
-            });
+        let nothing = InterruptExecutionOutcome {
+            interrupted: false,
+            execution_id: None,
+        };
+        let Some(execution) = self
+            .store
+            .active_execution_for_thread(thread_key)
+            .await?
+            .filter(|active| execution_id.is_none_or(|id| id == active.execution_id))
+        else {
+            return Ok(nothing);
         };
         // Anyone in the thread may stop a turn that no API client started.
         if let Some(requester) = &requester
@@ -4287,10 +4404,15 @@ impl SessionRuntime {
 
         let pipe = self
             .wait_for_active_steering_pipe(thread_key, &execution.execution_id)
-            .await
-            .map_err(SessionRuntimeError::BadRequest)?;
+            .await;
+        // The turn can end while its pipe opens. The checks above did not cover
+        // the next one, so leave it alone.
+        let active = self.store.active_execution_for_thread(thread_key).await?;
+        if active.is_none_or(|active| active.execution_id != execution.execution_id) {
+            return Ok(nothing);
+        }
         write_input_lines(
-            &pipe,
+            &pipe.map_err(SessionRuntimeError::BadRequest)?,
             &input_lines,
             thread_key,
             &execution.execution_id,
@@ -8615,15 +8737,99 @@ fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Valu
         .map(|m| &m.metadata)
 }
 
+pub fn live_input(message: &SessionMessageInput) -> bool {
+    // A Slack delivery can backfill several older mentions. Only the live
+    // input is a command, regardless of which rows were already stored.
+    message.role == MessageRole::User
+        && !(message.metadata["source"] == "slackbotv2" && message.metadata["action"] == "history")
+}
+
+struct KeyedInput<'a> {
+    id: String,
+    client_id: &'a str,
+    row: &'a AppendedMessage,
+}
+
+impl KeyedInput<'_> {
+    /// Only the original, still-running task may accept a late steer.
+    /// An idle submission is always its own turn, even if it now queues.
+    fn unsubmitted(&self, status: &ThreadStatus) -> Option<SteeringOutcome> {
+        match self.row.input_target.as_ref() {
+            Some(Value::Null) => Some(SteeringOutcome::idle()),
+            Some(Value::String(id)) if status.running.as_ref() == Some(id) => None,
+            target => Some(SteeringOutcome {
+                steer_id: Some(self.id.clone()),
+                ..SteeringOutcome::unconfirmed(
+                    target.is_some().then_some(SteeringReason::TargetEnded),
+                )
+            }),
+        }
+    }
+
+    fn placement(
+        &self,
+        status: &ThreadStatus,
+    ) -> Result<Option<SteeringOutcome>, SessionRuntimeError> {
+        use centaur_session_core::InputReceipt;
+        let Some(receipt) = &status.receipt else {
+            return Ok(None);
+        };
+        let separate = |started_by_api_client| SteeringOutcome {
+            status: SteeringStatus::Delivered,
+            execution_id: Some(self.id.clone()),
+            started_by_api_client,
+            reason: Some(SteeringReason::MissedTurn),
+            steer_id: None,
+        };
+        Ok(Some(match receipt {
+            InputReceipt::Start {
+                client_message_id,
+                started_by_api_client,
+            } if client_message_id == self.client_id => separate(*started_by_api_client),
+            InputReceipt::Promoted {
+                message_id,
+                started_by_api_client,
+            } if *message_id == self.row.message_id => separate(*started_by_api_client),
+            InputReceipt::Steer {
+                message_id,
+                target,
+                started_by_api_client,
+            } if *message_id == self.row.message_id => SteeringOutcome {
+                status: SteeringStatus::Delivered,
+                execution_id: Some(target.clone()),
+                started_by_api_client: *started_by_api_client,
+                reason: (status.running.as_ref() != Some(target))
+                    .then_some(SteeringReason::TargetEnded),
+                steer_id: Some(self.id.clone()),
+            },
+            _ => {
+                return Err(SessionRuntimeError::BadRequest(
+                    "stored submission does not belong to this message".into(),
+                ));
+            }
+        }))
+    }
+}
+
+fn single_live_input(messages: &[SessionMessageInput]) -> Option<(usize, &str)> {
+    let mut live = messages.iter().enumerate().filter(|(_, m)| live_input(m));
+    let (index, message) = live.next()?;
+    if live.next().is_some() {
+        return None;
+    }
+    Some((index, message.client_message_id.as_deref()?))
+}
+
 fn steering_input_lines<'a>(
     thread_key: &ThreadKey,
     messages: &'a [SessionMessageInput],
     appended: &'a [AppendedMessage],
+    keyed: bool,
 ) -> (Vec<String>, Vec<&'a Value>, Vec<&'a str>) {
     messages
         .iter()
         .zip(appended)
-        .filter(|(_, row)| row.inserted)
+        .filter(|(_, row)| row.inserted || (keyed && row.same_input))
         .filter_map(|(message, row)| {
             let line = steering_input_line(thread_key, message, &row.message_id)?;
             Some((line, &message.metadata, row.message_id.as_str()))
@@ -8636,8 +8842,21 @@ fn steering_input_line(
     message: &SessionMessageInput,
     message_id: &str,
 ) -> Option<String> {
-    if message.role != MessageRole::User {
+    if !live_input(message) {
         return None;
+    }
+    // Profile text is prompt context, never part of the user's idempotency
+    // payload. Only Slack ingress can supply it. Do not duplicate it in traces.
+    let mut metadata = message.metadata.clone();
+    let context = metadata
+        .as_object_mut()
+        .and_then(|m| m.remove("slack_requester_context"));
+    let mut content = message.parts.clone();
+    if metadata["slackbot_human"] == true
+        && metadata["api_client_id"].is_null()
+        && let Some(Value::String(text)) = context
+    {
+        content.insert(0, json!({"type": "text", "text": text}));
     }
     serde_json::to_string(&json!({
         "type": "user",
@@ -8646,14 +8865,14 @@ fn steering_input_line(
             "source": "session.append_messages",
             "action": "steer_active_execution",
             "message_id": message_id,
-            "metadata": message.metadata.clone(),
+            "metadata": metadata,
         },
         // The harness names the steer's userMessage item with it, tying the
         // item in the execution's output to the session message.
         "client_user_message_id": message_id,
         "message": {
             "role": message.role.as_ref(),
-            "content": message.parts.clone(),
+            "content": content,
         },
     }))
     .ok()
@@ -9726,17 +9945,17 @@ mod tests {
         );
     }
 
+    struct FixedPrompt(Result<Option<String>, String>);
+
+    #[async_trait::async_trait]
+    impl SystemPromptSource for FixedPrompt {
+        async fn system_prompt(&self) -> Result<Option<String>, String> {
+            self.0.clone()
+        }
+    }
+
     #[tokio::test]
     async fn nanocode_turns_carry_the_custom_system_prompt() {
-        struct Fixed(Result<Option<String>, String>);
-
-        #[async_trait::async_trait]
-        impl SystemPromptSource for Fixed {
-            async fn system_prompt(&self) -> Result<Option<String>, String> {
-                self.0.clone()
-            }
-        }
-
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
         let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let thread_key = nanocode_test_thread_key();
@@ -9750,7 +9969,8 @@ mod tests {
         for source in sources {
             nanocode_test_runtime(&brain)
                 .with_system_prompt_source(
-                    source.map(|prompt| Arc::new(Fixed(prompt)) as Arc<dyn SystemPromptSource>),
+                    source
+                        .map(|prompt| Arc::new(FixedPrompt(prompt)) as Arc<dyn SystemPromptSource>),
                 )
                 .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
                 .await
@@ -9767,6 +9987,57 @@ mod tests {
             prompts,
             [None, Some(json!("Answer in French.")), None, None]
         );
+    }
+
+    #[tokio::test]
+    async fn nanocode_uses_the_stored_persona_only_after_rechecking_its_source() {
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
+        let key = nanocode_test_thread_key();
+        let mut session = nanocode_test_session(&key);
+        session.persona_id = Some("public".to_owned());
+        let mut runtime = nanocode_test_runtime(&brain).with_personas(scoped_personas());
+        let mut input = nanocode_turn_input(None);
+        input.metadata = Some(json!({"persona_id":"private","prompt":"untrusted"}));
+        runtime
+            .submit_brain_turn(&brain, &key, &session, input)
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.recorded_turns()[0].body["system_prompt"],
+            "public prompt"
+        );
+
+        runtime = runtime.with_system_prompt_source(Some(Arc::new(FixedPrompt(Ok(Some(
+            "Deployment".to_owned(),
+        ))))));
+        assert_eq!(
+            runtime
+                .brain_system_prompt(&session, None, Some("Bot"))
+                .await
+                .unwrap()
+                .unwrap(),
+            "Deployment\n\n---\n\npublic prompt\n\n---\n\nBot"
+        );
+
+        runtime.iron_control = Arc::new(crate::adoption_tests::UnreadablePrincipal(Some(
+            "prn_denied",
+        )));
+        for (persona, principal) in [
+            ("removed", Some("prn_test")),
+            ("public", Some("prn_denied")),
+            ("public", None),
+        ] {
+            session.persona_id = Some(persona.to_owned());
+            session.iron_control_principal = principal.map(str::to_owned);
+            assert!(
+                runtime
+                    .submit_brain_turn(&brain, &key, &session, nanocode_turn_input(None))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(fake.recorded_turns().len(), 1);
     }
 
     #[tokio::test]
@@ -10177,12 +10448,14 @@ mod tests {
         let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
+        let stop = async |execution_id: Option<&str>| {
+            runtime
+                .interrupt_brain_turn(&brain, &thread_key, execution_id, "stop", None, None)
+                .await
+        };
 
         // Nothing running: the existing response shape, with no execution.
-        let idle = runtime
-            .interrupt_brain_turn(&brain, &thread_key, "stop", None, None)
-            .await
-            .expect("interrupt idle thread");
+        let idle = stop(None).await.expect("interrupt idle thread");
         assert!(!idle.interrupted);
         assert_eq!(idle.execution_id, None);
 
@@ -10190,8 +10463,7 @@ mod tests {
             "interrupted": true,
             "request_id": "exe_running",
         }));
-        let outcome = runtime
-            .interrupt_brain_turn(&brain, &thread_key, "stop", None, None)
+        let outcome = stop(Some("exe_running"))
             .await
             .expect("interrupt running thread");
         assert!(outcome.interrupted);
@@ -10199,7 +10471,9 @@ mod tests {
 
         let interrupts = fake_brain.recorded_interrupts();
         assert_eq!(interrupts.len(), 2);
+        assert!(interrupts[0].body.get("execution_id").is_none());
         assert_eq!(interrupts[1].thread_key, thread_key.as_str());
+        assert_eq!(interrupts[1].body["execution_id"], "exe_running");
         assert_eq!(interrupts[1].body["reason"], "stop");
     }
 
@@ -10367,9 +10641,9 @@ mod tests {
 
         let steered = runtime
             .submit_brain_steer(
-                &brain,
-                &thread_key,
+                (&brain, brain.thread_status(&thread_key).await),
                 &session,
+                None,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
                 None,
@@ -10409,9 +10683,9 @@ mod tests {
         // Two messages have no single turn to name, and the field is then left out.
         let several = runtime
             .submit_brain_steer(
-                &brain,
-                &thread_key,
+                (&brain, brain.thread_status(&thread_key).await),
                 &session,
+                None,
                 vec![nanocode_steer_line(&thread_key); 2],
                 [&json!({}), &json!({})].into_iter(),
                 None,
@@ -10443,9 +10717,9 @@ mod tests {
         let steer = async |session: &Session, metadata: Value| {
             runtime
                 .submit_brain_steer(
-                    &brain,
-                    &thread_key,
+                    (&brain, brain.thread_status(&thread_key).await),
                     session,
+                    None,
                     vec![nanocode_steer_line(&thread_key)],
                     std::iter::once(&metadata),
                     None,
@@ -10562,9 +10836,9 @@ mod tests {
             let before = fake_brain.recorded_turns().len();
             let outcome = runtime
                 .submit_brain_steer(
-                    &brain,
-                    &thread_key,
+                    (&brain, brain.thread_status(&thread_key).await),
                     &session,
+                    None,
                     vec![nanocode_steer_line(&thread_key)],
                     std::iter::once(&json!({})),
                     None,
@@ -10605,34 +10879,30 @@ mod tests {
         let runtime = nanocode_test_runtime(&brain);
         let key = nanocode_test_thread_key();
         let private = Some(SteeringReason::PrivateTurn);
-        for (reason, status, why) in [
+        for (code, status, why) in [
+            ("private_turn", SteeringStatus::NotDelivered, private),
             (
-                "steer requester differs from running turn",
-                SteeringStatus::NotDelivered,
-                private,
+                "target_ended",
+                SteeringStatus::DeliveryUnknown,
+                Some(SteeringReason::TargetEnded),
             ),
+            ("unknown", SteeringStatus::NotDelivered, None),
             (
-                "account turns require a separate input",
-                SteeringStatus::NotDelivered,
-                private,
-            ),
-            (
-                "steer has no access of its own",
-                SteeringStatus::NotDelivered,
-                None,
-            ),
-            (
-                "no running turn to steer",
+                "no_active_execution",
                 SteeringStatus::NoActiveExecution,
                 None,
             ),
         ] {
-            fake.reject_turns(409, json!({"error":reason}).to_string());
+            // Text is deliberately misleading. Only the stable code can authorize a new turn.
+            fake.reject_turns(
+                409,
+                json!({"code":code,"error":"no running turn to steer"}).to_string(),
+            );
             let result = runtime
                 .submit_brain_steer(
-                    &brain,
-                    &key,
+                    (&brain, brain.thread_status(&key).await),
                     &nanocode_test_session(&key),
+                    None,
                     vec![nanocode_steer_line(&key)],
                     std::iter::once(&json!({"api_client_id":"acl_a"})),
                     None,
@@ -10641,7 +10911,10 @@ mod tests {
             assert_eq!((result.status, result.reason), (status, why));
             assert_eq!(
                 result.execution_id.is_none(),
-                status == SteeringStatus::NoActiveExecution
+                matches!(
+                    status,
+                    SteeringStatus::NoActiveExecution | SteeringStatus::DeliveryUnknown
+                )
             );
         }
     }
@@ -10663,9 +10936,9 @@ mod tests {
 
             let idle = runtime
                 .submit_brain_steer(
-                    &brain,
-                    &thread_key,
+                    (&brain, brain.thread_status(&thread_key).await),
                     &session,
+                    None,
                     vec![nanocode_steer_line(&thread_key)],
                     std::iter::once(&json!({})),
                     None,
@@ -10699,9 +10972,9 @@ mod tests {
 
         let outcome = runtime
             .submit_brain_steer(
-                &brain,
-                &thread_key,
+                (&brain, brain.thread_status(&thread_key).await),
                 &session,
+                None,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
                 None,
@@ -10730,9 +11003,9 @@ mod tests {
 
         let outcome = runtime
             .submit_brain_steer(
-                &brain,
-                &thread_key,
+                (&brain, brain.thread_status(&thread_key).await),
                 &session,
+                None,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
                 None,
@@ -11004,9 +11277,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn persona_registry_limits_public_access_to_public_source_roots() {
-        let registry = PersonaRegistry::new(
+    fn scoped_personas() -> PersonaRegistry {
+        PersonaRegistry::new(
             [
                 PersonaDefinition {
                     id: "private".to_owned(),
@@ -11036,8 +11308,12 @@ mod tests {
             ],
         )
         .unwrap()
-        .with_public_source_roots(["/repo/public/tools".to_owned()]);
+        .with_public_source_roots(["/repo/public/tools".to_owned()])
+    }
 
+    #[test]
+    fn persona_registry_limits_public_access_to_public_source_roots() {
+        let registry = scoped_personas();
         assert_eq!(
             registry.default_persona_id_for_access(&SessionRepoCacheAccess::All),
             Some("private")
@@ -11836,13 +12112,21 @@ mod tests {
                 parts: vec![json!({"type": "text", "text": "do not echo assistant"})],
                 metadata: json!({}),
             },
+            SessionMessageInput {
+                client_message_id: None,
+                role: MessageRole::User,
+                parts: vec![json!({"type": "text", "text": "old mention"})],
+                metadata: json!({"source": "slackbotv2", "action": "history"}),
+            },
         ];
-        let appended = ["msg-user", "msg-assistant"].map(|id| AppendedMessage {
+        let appended = ["msg-user", "msg-assistant", "msg-old"].map(|id| AppendedMessage {
             message_id: id.to_owned(),
             inserted: true,
+            same_input: true,
+            input_target: None,
         });
 
-        let (lines, metadata, ids) = steering_input_lines(&thread_key, &messages, &appended);
+        let (lines, metadata, ids) = steering_input_lines(&thread_key, &messages, &appended, false);
         assert_eq!(ids, ["msg-user"]);
         assert_eq!(metadata, [&messages[0].metadata]);
         assert_eq!(lines.len(), 1);
@@ -11854,6 +12138,34 @@ mod tests {
         assert_eq!(value["trace_metadata"]["message_id"], "msg-user");
         assert_eq!(value["client_user_message_id"], "msg-user");
         assert_eq!(value["message"]["content"][0]["text"], "steer now");
+    }
+
+    #[test]
+    fn only_verified_slack_steers_carry_requester_context() {
+        let key = ThreadKey::parse("slack:C1:1.2").unwrap();
+        for (human, client, contextual) in [
+            (true, None, true),
+            (false, None, false),
+            (true, Some("paired"), false),
+        ] {
+            let input = SessionMessageInput {
+                client_message_id: Some("correction".into()),
+                role: MessageRole::User,
+                parts: vec![json!({"type":"text","text":"new amount"})],
+                metadata: json!({"slackbot_human": human, "api_client_id":client,
+                    "slack_requester_context":"# Requester Context"}),
+            };
+            let raw = steering_input_line(&key, &input, "row").unwrap();
+            let line: Value = serde_json::from_str(&raw).unwrap();
+            let parts = line["message"]["content"].as_array().unwrap();
+            assert_eq!(parts.len(), if contextual { 2 } else { 1 });
+            assert_eq!(parts.last().unwrap()["text"], "new amount");
+            assert_eq!(
+                raw.matches("# Requester Context").count(),
+                usize::from(contextual)
+            );
+            assert!(!raw.contains("slack_requester_context"));
+        }
     }
 
     #[test]
@@ -13523,6 +13835,119 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interactive_scope_rejects_cli_personas_without_changing_the_workflow_host() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let host = runtime_with_personas(&store, backend.clone()).with_brain(Some(Arc::new(brain)));
+        let api = host.clone().into_interactive();
+        let key = ThreadKey::parse(format!("test:persona-scope-{}", uuid::Uuid::new_v4())).unwrap();
+        let selection = HarnessSelection::from_request(None, None);
+        assert_eq!(selection.harness(), &HarnessType::Nanocode);
+        assert_eq!(host.default_harness(), HarnessType::Codex);
+        assert_eq!(api.default_harness(), host.default_harness());
+        let rejected = api
+            .create_or_get_session(
+                &key,
+                selection.clone(),
+                Some("pinned"),
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await;
+        assert!(matches!(rejected, Err(SessionRuntimeError::BadRequest(_))));
+        assert!(matches!(
+            store.get_session(&key).await,
+            Err(SessionStoreError::NotFound { .. })
+        ));
+        let workflow = host
+            .create_or_get_session(
+                &key,
+                selection,
+                Some("pinned"),
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap();
+        assert_eq!(workflow.session.harness_type, HarnessType::ClaudeCode);
+        assert!(backend.created_specs().is_empty());
+        assert!(fake.recorded_turns().is_empty());
+        sqlx::query("DELETE FROM sessions WHERE thread_key = $1")
+            .bind(key.as_str())
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interactive_replay_fails_a_persisted_sandbox_request_once_without_booting() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let host = runtime_with(&store, backend.clone());
+        let api = host.clone().into_interactive();
+        // Production adoption uses the host handle. Even that handle must
+        // never boot a CLI for a session that now belongs to Brain.
+        for (runtime, harness) in [(&api, "codex"), (&host, "nanocode")] {
+            let key = ThreadKey::parse(format!("test:retired-{}", uuid::Uuid::new_v4())).unwrap();
+            let id = orphaned_execution(&store, &key, None, false).await;
+            sqlx::query("UPDATE sessions SET harness_type = $1 WHERE thread_key = $2")
+                .bind(harness)
+                .bind(key.as_str())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let queued = store
+                .active_execution_for_thread(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            let result = runtime
+                .adopt_orphaned_execution(&queued, false, None)
+                .await
+                .unwrap();
+            assert_eq!(result, OrphanAdoption::Adopted);
+            wait_for_event(&store, &key, "session.execution_failed").await;
+            assert!(
+                store
+                    .active_execution_for_thread(&key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let latest = store
+                .latest_execution_for_thread(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(latest.execution_id, id);
+            assert_eq!(latest.status, ExecutionStatus::Failed);
+            assert_eq!(
+                events(&store, &key)
+                    .await
+                    .iter()
+                    .filter(|event| event.event_type == "session.execution_failed")
+                    .count(),
+                1
+            );
+            sqlx::query("DELETE FROM sessions WHERE thread_key = $1")
+                .bind(key.as_str())
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        assert!(backend.created_specs().is_empty());
+        assert_eq!(backend.opens(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn persona_pinned_harness_applies_to_default_requests_and_yields_to_explicit_overrides() {
         let Some(store) = test_store().await else {
             return;
@@ -14148,6 +14573,185 @@ mod adoption_tests {
         assert_eq!(report.idle_pause_attempts, 2);
         assert_eq!(report.failed_idle_pauses, 0);
         reset_test_store(&store).await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_steer_receipt_is_recovered_for_only_the_original_input() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let key = ThreadKey::parse(format!("test:receipt-{}", uuid::Uuid::new_v4())).unwrap();
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        fake.set_thread_status(
+            json!({"running":"exe_first","queued":[],"started_by_api_client":true}),
+        );
+        let runtime = runtime_with(
+            &store,
+            Arc::new(MockBackend::new(SandboxStatus::Running, vec![])),
+        )
+        .with_brain(Some(Arc::new(
+            BrainClient::new(fake.url(), fake.signer()).unwrap(),
+        )))
+        .into_interactive();
+        store
+            .create_or_get_session(
+                &key,
+                &HarnessType::Nanocode,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let send_id = async |id: &str, author: &str, text: &str| {
+            runtime
+                .append_messages_with_steering(
+                    &key,
+                    &[SessionMessageInput {
+                        client_message_id: Some(id.to_owned()),
+                        role: MessageRole::User,
+                        parts: vec![json!({"type":"text","text":text})],
+                        metadata: json!({"slack_user_id":author,"input_target":"exe_next"}),
+                    }],
+                    None,
+                )
+                .await
+        };
+        let send = async |author: &str, text: &str| send_id("live", author, text).await;
+        let first = send("U1", "my input").await.unwrap();
+        let steer = first.steering.unwrap();
+        let id = brain::request_id(&key, Some("live"));
+        assert_eq!(steer.steer_id.as_deref(), Some(id.as_str()));
+        for running in [Some("exe_next"), None] {
+            fake.set_thread_status(json!({"running":running,"queued":[],"receipt":{
+                "kind":"steer","message_id":first.message_ids[0],"target":"exe_first","started_by_api_client":true
+            }}));
+            let repeat = send("U1", "my input").await.unwrap().steering.unwrap();
+            assert_eq!(repeat.status, SteeringStatus::Delivered);
+            assert_eq!(repeat.execution_id.as_deref(), Some("exe_first"));
+            assert_eq!(repeat.steer_id, steer.steer_id);
+            assert_eq!(repeat.reason, Some(SteeringReason::TargetEnded));
+            assert!(repeat.started_by_api_client);
+        }
+        for receipt in [
+            json!({"kind":"start","client_message_id":"live","started_by_api_client":false}),
+            json!({"kind":"promoted","message_id":first.message_ids[0],"started_by_api_client":false}),
+        ] {
+            fake.set_thread_status(json!({"running":"exe_next","queued":[],"receipt":receipt}));
+            let repeat = send("U1", "my input").await.unwrap().steering.unwrap();
+            assert_eq!(repeat.execution_id.as_deref(), Some(id.as_str()));
+            assert_eq!(repeat.reason, Some(SteeringReason::MissedTurn));
+            assert!(repeat.steer_id.is_none());
+        }
+        fake.set_thread_status(json!({"running":"exe_next","queued":[],"receipt":{
+            "kind":"start","client_message_id":"unrelated","started_by_api_client":false
+        }}));
+        assert!(matches!(
+            send("U1", "my input").await,
+            Err(SessionRuntimeError::BadRequest(_))
+        ));
+        // The first append may have committed while the model service has
+        // no receipt yet. Its client id still cannot mean something else.
+        fake.set_thread_status(json!({"running":null,"queued":[]}));
+        for (author, text) in [("U1", "changed"), ("U2", "my input")] {
+            assert!(matches!(
+                send(author, text).await,
+                Err(SessionRuntimeError::BadRequest(_))
+            ));
+        }
+        assert_eq!(fake.recorded_turns().len(), 1);
+        // No receipt does not mean a different execution can take the
+        // correction. Neither idle nor a changed task is permission to start.
+        for running in [None, Some("exe_next")] {
+            fake.set_thread_status(json!({"running":running,"queued":[]}));
+            let unknown = send("U1", "my input").await.unwrap().steering.unwrap();
+            assert_eq!(unknown.status, SteeringStatus::DeliveryUnknown);
+            assert_eq!(unknown.steer_id, steer.steer_id);
+            assert_eq!(unknown.execution_id, None);
+            assert_eq!(fake.recorded_turns().len(), 1);
+        }
+        fake.set_thread_status(json!({"running":"exe_first","queued":[]}));
+        let recovered = send("U1", "my input").await.unwrap().steering.unwrap();
+        assert_eq!(recovered.steer_id.as_deref(), Some(id.as_str()));
+        assert_eq!(recovered.execution_id.as_deref(), Some("exe_first"));
+        let turns = fake.recorded_turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].body["request_id"], turns[1].body["request_id"]);
+        assert_eq!(
+            turns[1].body["input_line"]["client_user_message_id"],
+            first.message_ids[0]
+        );
+        // A known idle snapshot is distinct from missing placement data.
+        fake.set_thread_status(json!({"running":null,"queued":[]}));
+        for _ in 0..2 {
+            let idle = send_id("idle", "U1", "new task").await.unwrap();
+            assert_eq!(
+                idle.steering.unwrap().status,
+                SteeringStatus::NoActiveExecution
+            );
+        }
+        fake.set_thread_status(json!({"running":"exe_next","queued":[]}));
+        let changed = send_id("idle", "U1", "new task").await.unwrap();
+        assert_eq!(
+            changed.steering.unwrap().status,
+            SteeringStatus::NoActiveExecution
+        );
+        // A legacy row or an unavailable status has no trusted target.
+        store
+            .append_messages(
+                &key,
+                &[SessionMessageInput {
+                    client_message_id: Some("legacy".into()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type":"text","text":"old"})],
+                    metadata: json!({"slack_user_id":"U1","input_target":"exe_next"}),
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        let legacy = send_id("legacy", "U1", "old").await.unwrap();
+        assert_eq!(
+            legacy.steering.unwrap().status,
+            SteeringStatus::DeliveryUnknown
+        );
+        fake.set_thread_status(json!({"running":"exe_first","queued":[]}));
+        // History is not a command. The first live copy must be able to
+        // supply its own verified speaker and target exactly once.
+        let mut history = SessionMessageInput {
+            client_message_id: Some("prior".into()),
+            role: MessageRole::User,
+            parts: vec![json!({"type":"text","text":"earlier mention"})],
+            metadata: json!({"source":"slackbotv2","action":"history","user_id":"U1"}),
+        };
+        let saved = store
+            .append_messages(&key, &[history.clone()], None)
+            .await
+            .unwrap();
+        assert!(saved[0].input_target.is_none());
+        for (author, target, accepted) in
+            [("U2", "wrong", false), ("U1", "A", true), ("U1", "B", true)]
+        {
+            history.metadata =
+                json!({"source":"slackbotv2","slack_user_id":author,"user_id":author});
+            let rows = store
+                .append_messages(&key, &[history.clone()], Some(("prior", json!(target))))
+                .await
+                .unwrap();
+            assert_eq!(rows[0].same_input, accepted);
+            assert_eq!(rows[0].input_target, accepted.then(|| json!("A")));
+            assert_eq!(rows[0].message_id, saved[0].message_id);
+        }
+        // Even if both readers arrive before a receipt exists, both HTTP
+        // submissions use the same Brain key. The log can accept only one.
+        let (a, b) = tokio::try_join!(send("U1", "my input"), send("U1", "my input")).unwrap();
+        assert_eq!(a.steering, b.steering);
+        assert!(
+            fake.recorded_turns()
+                .iter()
+                .all(|turn| turn.body["request_id"] == id)
+        );
     }
 
     #[tokio::test]
@@ -15259,14 +15863,18 @@ mod adoption_tests {
             .unwrap();
         assert_eq!(refused.status, SteeringStatus::NotDelivered);
         assert!(refused.started_by_api_client);
-        assert!(matches!(
-            runtime
-                .interrupt_active_execution(&key, "stop", Some("acl_b"), None)
-                .await,
-            Err(SessionRuntimeError::ForeignRequester)
-        ));
+        let named = Some(execution.execution_id.as_str());
+        // Naming the execution gives no right to stop it.
+        for target in [None, named] {
+            assert!(matches!(
+                runtime
+                    .interrupt_active_execution(&key, target, "stop", Some("acl_b"), None)
+                    .await,
+                Err(SessionRuntimeError::ForeignRequester)
+            ));
+        }
         let stopped = runtime
-            .interrupt_active_execution(&key, "stop", Some("acl_a"), None)
+            .interrupt_active_execution(&key, named, "stop", Some("acl_a"), None)
             .await
             .unwrap();
         assert_eq!(stopped.execution_id.as_ref(), Some(&execution.execution_id));
@@ -15274,6 +15882,53 @@ mod adoption_tests {
             .complete_execution(&execution.execution_id)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_never_reaches_the_execution_after_the_one_it_found() {
+        use tokio::io::AsyncReadExt;
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let key = ThreadKey::parse(format!("test:stop-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, vec![]));
+        let runtime = runtime_with(&store, backend.clone());
+        let (io, _stdout, mut stdin) = mock_io();
+        let start = || orphaned_execution(&store, &key, Some("mock-sbx"), true);
+        let stop = async |execution_id: Option<&str>| {
+            let outcome = runtime
+                .interrupt_active_execution(&key, execution_id, "stop", None, None)
+                .await
+                .unwrap();
+            (outcome.interrupted, outcome.execution_id)
+        };
+
+        // The stop finds the first execution, then waits here for its pipe.
+        let first = start().await;
+        let mut pipes = backend.ios.lock().await;
+        let replace = async {
+            wait_for_opens(&backend, 1).await;
+            store.complete_execution(&first).await.unwrap();
+            let second = start().await;
+            pipes.push_back(io);
+            drop(pipes);
+            second
+        };
+        let (late, second) = tokio::join!(stop(Some(&first)), replace);
+        assert_eq!(late, (false, None));
+        assert_eq!(stop(Some(&first)).await, (false, None));
+
+        // Its exact ID and a stop that names nothing both mean the second one.
+        for target in [Some(second.as_str()), None] {
+            assert_eq!(stop(target).await, (true, Some(second.clone())));
+        }
+        let mut written = vec![0; 64 * 1024];
+        let read = stdin.read(&mut written).await.unwrap();
+        let written = String::from_utf8_lossy(&written[..read]);
+        assert_eq!(written.lines().count(), 2, "{written}");
+        store.complete_execution(&second).await.unwrap();
+        assert_eq!(stop(Some(&second)).await, (false, None));
     }
 
     #[tokio::test]
@@ -15356,22 +16011,28 @@ mod adoption_tests {
             SteeringStatus::Delivered
         );
         let turn = &fake.recorded_turns()[0].body;
-        assert_eq!(turn["requester"], speaker.id);
+        assert!(turn["requester"].is_null());
         let mut metadata = turn["metadata"].clone();
         let renewed = metadata["running_turn_tokens"].take();
         assert_eq!(
             metadata,
             json!({"principal_id":speaker.id,"slack_display_name":"Ada","teammate":true,
-                "slack_user_id":"U12345678","slack_team_id":team,"running_turn_tokens":null})
+                "slack_user_id":"U12345678","slack_team_id":team,"running_turn_tokens":null,"steer_execution_id":"exe_active"})
         );
-        // Her own access for the running turn, and the room's, which names nobody.
+        // Both a resumed turn and an unread steer have only the room's grants.
         let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
-        let [own, room] = ["tool_token", "room_tool_token"]
-            .map(|key| verifier.verify(renewed[key].as_str().unwrap()).unwrap());
-        assert_eq!(own.requester, Some(speaker.id));
+        let own = verifier
+            .verify(turn["tool_token"].as_str().unwrap())
+            .unwrap();
+        let room = verifier
+            .verify(renewed["tool_token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(own.requester, None);
         assert_eq!((room.requester, room.private_hosts), (None, Some(vec![])));
         assert_eq!((room.sub, room.tools), (own.sub, own.tools));
-        assert_eq!([own.execution_id, room.execution_id], ["exe_active"; 2]);
+        assert_eq!(room.execution_id, "exe_active");
+        assert_eq!(turn["request_id"], own.execution_id);
+        assert!(renewed.get("room_tool_token").is_none());
         let mut outsider = ada.clone();
         outsider.metadata["slack_team_id"] = json!("T0THER");
         steer(&[outsider]).await;
@@ -15506,7 +16167,7 @@ mod adoption_tests {
         };
         let stop = async |client: Option<&str>, metadata: &Value| {
             runtime
-                .interrupt_active_execution(&key, "stop", client, Some(metadata))
+                .interrupt_active_execution(&key, None, "stop", client, Some(metadata))
                 .await
         };
         let client = Some("acl_a");
@@ -15541,7 +16202,7 @@ mod adoption_tests {
         assert!(stop(None, &ada.0).await.unwrap().interrupted);
         store.complete_execution(&turn.execution_id).await.unwrap();
 
-        // On the Brain, the person is the signed requester of the channel's turn.
+        // The channel is the only tool principal. The verified speaker remains identifiable.
         store
             .switch_session_harness(&key, &HarnessType::Nanocode)
             .await
@@ -15578,7 +16239,8 @@ mod adoption_tests {
             .unwrap()
             .verify(body["tool_token"].as_str().unwrap())
             .unwrap();
-        assert_eq!(grant.requester.as_ref(), Some(&ada.2));
+        assert!(grant.requester.is_none());
+        assert_eq!(body["metadata"]["turn_speaker"], ada.2);
         assert_eq!(Some(&grant.sub), session.iron_control_principal.as_ref());
         assert_ne!(grant.sub, ada.2);
         assert_eq!(body["requester_user_id"], json!(ada.2));

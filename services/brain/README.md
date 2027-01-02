@@ -29,13 +29,32 @@ token can be accepted as the other. `/healthz` is unauthenticated for probes.
 | `GET /healthz` | Readiness and liveness. |
 | `POST /v1/threads/{thread_key}/turns` | Submit a turn: `{"request_id", "input_line", "steer", "tool_token", "hands_token", "system_prompt"}`. Idempotent by `request_id`; a different input under the same id is a 409. `steer: true` folds the turn into the running one when there is one. The tokens and `system_prompt` are optional; see [Code Mode](#code-mode), [Hands](#hands), and [System prompt](#system-prompt). |
 | `GET /v1/threads/{thread_key}` | The thread's unfinished turns: `{"running", "queued"}`. |
-| `POST /v1/threads/{thread_key}/interrupt` | Cancel the running turn. |
+| `POST /v1/threads/{thread_key}/interrupt` | Cancel the running turn. An optional `execution_id` restricts the stop to that turn. A mismatch returns `interrupted: false`. |
 | `GET /v1/threads/{thread_key}/events?after_event_id=N[&execution_id=R]` | The thread's session event stream, in the same SSE format as api-rs `/api/session/{key}/events`. |
 
 `input_line` is one blocks-protocol user line, as api-rs would write it to a
 harness. The request id is the execution id clients see. A thread gets a fresh
 UUIDv7 nanocode session id the first time it appears, recorded in
 `nanocode.thread_sessions` (in memory without a database).
+
+## Shared rooms and personal accounts
+
+A shared Magnify chat or Slack channel uses room access for its entire model
+session. A verified teammate may steer it without changing its credentials.
+The requester can authorize a specific personal operation. A shared turn
+receives a limited receipt for a write. Personal Slack history and Gmail
+draft reads require an owner-only native chat. Posting reviewed text sends
+a new message under the owner's identity.
+
+Brain rejects old shared sessions with HTTP 409 and `session_retired`.
+Start a new thread. Never resume the old provider session or copy its
+checkpoint. Private chats and Compliance cases retain separate rules.
+
+The stored operation determines the owner's explicit `allow` or `send`
+decision. A correction admitted before approval withdraws the pending card.
+A replacement requires evidence that its model request followed the update.
+Approval authorizes one claim. A claim can outlive a stop, and an uncertain
+provider outcome requires checking the provider before repeating the action.
 
 ## Event stream
 
@@ -48,7 +67,16 @@ turn normalizer), `session.first_token`, and exactly one of
 or `session.execution_cancelled`. Event ids are `seq * 64 + k` for log seq
 `seq`: they increase monotonically per thread and are stable across replay.
 With `execution_id`, the stream carries only that turn and ends after its
-terminal event.
+terminal event. A `session.stream_error` reports a connection fault.
+Resume from the last cursor to find the actual outcome.
+
+For a single live follow-up the append receipt names the accepting
+`execution_id`. Match both that ID and `steer_id` on
+`session.steering_delivered`. If the execution ends without reading the
+message, follow `steer_id` as its own turn. On `missed_turn` the returned
+`execution_id` already names the new turn. In both cases reuse the existing
+execution. `session.account_approval` carries `pending` for replay. Read
+account details separately as the authenticated viewer.
 
 The brain commits the log before it publishes events, so a client never sees an
 event that a crash could take back. After a crash, nanocode resumes an
@@ -107,8 +135,8 @@ retires it with the turn. A tool call reads the thread's running turn and uses
 the token in that turn's record, so a turn queued behind it, with another
 requester's token, never changes the running turn's access, and a turn
 submitted without a token has none. A retry of the same request keeps the
-token it was first submitted with. A steer mints no token and folds into the
-running turn, so it uses that turn's.
+token it was first submitted with. A steer that joins uses the running
+turn's token. Its own turn credentials apply only if it runs separately.
 
 Each tool call sends the turn's token as `Authorization: Bearer` and
 nothing else, directly rather than through any egress proxy. The executor
@@ -139,7 +167,7 @@ api-rs sends a `hands_token` next to `tool_token` with each turn: a token for
 the `centaur-hands` audience that names the thread and its principal, so the
 Code Mode token cannot lease a hand. The brain verifies it like the Code Mode
 token, drops one that fails or names another thread, and keeps it in the
-turn's metadata. Steers get none; they use the running turn's.
+turn's metadata. A steer that joins uses the running turn's credentials.
 
 - Checkout calls `POST /api/hands/leases`, which returns the thread's live hand
   or a fresh one, and keeps the lease in memory. After a restart the model

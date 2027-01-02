@@ -1,0 +1,24 @@
+diff --git a/e2e/tests/workflows.test.ts b/e2e/tests/workflows.test.ts
+index d3c612b4806bbfa2b5a42c781a441b7494eec9bf..d4c0eafcf95c227df6a62a417be64d32c4a9d7e7 100644
+--- a/e2e/tests/workflows.test.ts
++++ b/e2e/tests/workflows.test.ts
+@@ -177,6 +177,9 @@ async def handler(params, ctx):
+     model: 'gpt-5.4',
+     prompt: `Answer the workflow. ${answer.token}`
+   })
++  // A short sleep can expire while its checkpoint is saved. Hold the event
++  // until the run has actually suspended, either on the sleep or on the event.
++  await waitForRun(started.run_id, 'sleeping')
+   await api.ok('POST', '/api/workflows/events', {
+     event_type: 'e2e_test',
+     correlation_id: correlationId,
+@@ -185,8 +188,7 @@ async def handler(params, ctx):
+   const run = await waitForRun(started.run_id, 'completed', 300_000)
+   const output = run.result.output
+ 
+-  // The step ran before the durable sleep, in a host process the sleep ended:
+-  // its result is replayed from the checkpoint, not recomputed.
++  // A different host must replay the value saved before suspension.
+   expect(output.checkpoint.host_instance_id).not.toBe(output.result_host_instance_id)
+   expect(output.event).toEqual({ approved: true })
+   expect(output.agent.status).toBe('completed')

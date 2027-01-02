@@ -5,9 +5,7 @@
 // disabling it revokes all access.
 import { randomUUID } from 'node:crypto'
 import { expect, test } from 'bun:test'
-import { apiClients, ironControl, model, releaseSandboxesAfterAll, turnTimeoutMs } from '../lib'
-
-releaseSandboxesAfterAll()
+import { apiClients, db, identityProbe, ironControl, model, turnTimeoutMs, type Script } from '../lib'
 
 const sessionPath = (key: string) => `/api/session/${encodeURIComponent(key)}`
 
@@ -19,33 +17,38 @@ test('an API client runs a turn as its principal, only in its own namespace', as
   const session = apiClients.as(token.body.access_token)
 
   const key = `api:${client.clientId}:${randomUUID()}`
-  const created = await session.ok('POST', sessionPath(key), { harness_type: 'codex' })
+  const created = await session.ok('POST', sessionPath(key), { harness_type: 'nanocode' })
   expect(created.iron_control_principal).toBe(client.principalId)
 
   for (const other of [`api:acl_other:${randomUUID()}`, `e2e-api:${randomUUID()}`]) {
-    const { status } = await session.request('POST', sessionPath(other), { harness_type: 'codex' })
+    const { status } = await session.request('POST', sessionPath(other), { harness_type: 'nanocode' })
     expect({ other, status }).toEqual({ other, status: 403 })
   }
   expect((await session.request('POST', '/api/sandboxes/drain')).status).toBe(403)
 
+  const execute = async (script: Script) => {
+    await model.register(script)
+    const text = `Say hello. ${script.token}`
+    await session.ok('POST', `${sessionPath(key)}/messages`, {
+      messages: [{ role: 'user', parts: [{ type: 'text', text }] }]
+    })
+    const execution = await session.ok('POST', `${sessionPath(key)}/execute`, {
+      input_lines: [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text }] } })]
+    })
+    const events = await session.events(key, execution.execution_id)
+    expect(events.at(-1)?.event).toBe('session.execution_completed')
+    expect(events.some(event => event.event === 'session.sandbox_ready')).toBe(false)
+    return execution.execution_id
+  }
   const script = model.says('Hello from the API client.')
-  await model.register(script)
-  const text = `Say hello. ${script.token}`
-  await session.ok('POST', `${sessionPath(key)}/messages`, {
-    messages: [{ role: 'user', parts: [{ type: 'text', text }] }]
-  })
-  const execution = await session.ok('POST', `${sessionPath(key)}/execute`, {
-    input_lines: [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text }] } })]
-  })
-  const events = await session.events(key, execution.execution_id)
-
-  expect(events.at(-1)?.event).toBe('session.execution_completed')
-  const ready = events.find(event => event.event === 'session.sandbox_ready')
-  if (!ready) throw new Error(`the turn recorded no ready sandbox: ${JSON.stringify(events)}`)
-  const proxy = await ironControl.proxy(JSON.parse(ready.data).sandbox_id)
-  expect(proxy.principal.foreignId).toBe(client.principalForeignId)
-  expect(proxy.requester).toBeNull()
+  await execute(script)
   expect(await model.requests(script)).toHaveLength(1)
+
+  const probe = identityProbe('Checked my principal.')
+  const identity = await ironControl.turn(probe, await execute(probe))
+  expect(identity.principal.foreignId).toBe(client.principalForeignId)
+  expect(identity.requester).toBeNull()
+  expect(await db`select 1 from session_executions where thread_key = ${key}`).toHaveLength(0)
 
   const rotated = await apiClients.rotate(client)
   expect((await session.request('GET', sessionPath(key))).status).toBe(401)
@@ -68,7 +71,7 @@ test('an API client token carries only the scopes it asked for', async () => {
   expect(token.body.scope).toBe('sessions:read')
   const session = apiClients.as(token.body.access_token)
   const { status } = await session.request('POST', sessionPath(`api:${client.clientId}:${randomUUID()}`), {
-    harness_type: 'codex'
+    harness_type: 'nanocode'
   })
   expect(status).toBe(403)
 

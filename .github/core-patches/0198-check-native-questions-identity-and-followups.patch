@@ -1,0 +1,994 @@
+diff --git a/e2e/fakes/model-server.ts b/e2e/fakes/model-server.ts
+index 30785708e73ca560b1791971a3ca4e7e933584d7..166ae35955bdff682e7a2f3fd819ec8beabce0b2 100644
+--- a/e2e/fakes/model-server.ts
++++ b/e2e/fakes/model-server.ts
+@@ -262,12 +262,14 @@ async function anthropicMessage(path: string, caller: Caller, body: any): Promis
+   }
+   const answered = hasAnthropicToolResult(body.messages ?? [])
+   if (!predicting && !answered && (reply?.questions || reply?.run)) {
++    // Follow the tool the caller actually offered. Brain exposes the same
++    // question protocol to both providers. The CLI has its own schema.
++    const native = body.tools?.some((tool: { name: string }) => tool.name === 'request_user_input')
+     const input = reply.questions
+-      ? { questions: reply.questions.map(({ id: _id, ...question }) => ({ ...question, multiSelect: false })) }
++      ? { questions: native ? reply.questions : reply.questions.map(({ id: _id, ...question }) => ({ ...question, multiSelect: false })) }
+       : { command: reply.run, description: 'Run the scripted command' }
+-    const content = {
+-      type: 'tool_use', id: `toolu_${randomUUID()}`, name: reply.questions ? 'AskUserQuestion' : 'Bash', input
+-    }
++    const name = reply.questions ? (native ? 'request_user_input' : 'AskUserQuestion') : 'Bash'
++    const content = { type: 'tool_use', id: `toolu_${randomUUID()}`, name, input }
+     if (!body.stream) return Response.json({ ...message, content: [content], stop_reason: 'tool_use' })
+     return sse([
+       { type: 'message_start', message },
+@@ -298,12 +300,13 @@ function record(
+   body: any,
+   conversation: unknown[]
+ ): Reply | undefined {
+-  // Claude returns tool results as a new user message without the script token.
+-  // Its native prediction also appends a user message without the script token.
+-  // Only these continuations inherit the preceding conversation's script.
++  // Only provider continuations without a new script inherit the preceding
++  // script. Nanocode asks once more on an empty OpenAI answer.
++  const input = lastUserText(conversation)
+   const continuation = provider === 'anthropic'
+-    && (hasAnthropicToolResult(conversation) || isAnthropicPromptSuggestion(conversation))
+-  const reply = findReply(lastUserText(conversation)) ?? (continuation ? findReply(JSON.stringify(conversation)) : undefined)
++    ? hasAnthropicToolResult(conversation) || isAnthropicPromptSuggestion(conversation)
++    : input.includes('<empty_response>')
++  const reply = findReply(input) ?? (continuation ? findReply(JSON.stringify(conversation)) : undefined)
+   requests.push({
+     at: new Date().toISOString(),
+     provider,
+diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
+index 69125a2170a299dd53b419d9792afe40787b9adb..b7a8eab337b7d68a67cb04e52e2ce0ce8ec72c73 100644
+--- a/e2e/lib/index.ts
++++ b/e2e/lib/index.ts
+@@ -131,7 +131,12 @@ export type BrainTurn = {
+   context: string
+   execution: Execution
+   /** The api-rs `session.first_token` latency the brain reported, in milliseconds. */
+-  firstTokenMs: number
++  firstTokenMs?: number
++  /** Every started execution in the replay, excluding folded messages. */
++  executionIds: string[]
++  /** Messages incorporated into a running turn instead of starting their own. */
++  steerIds: string[]
++  request?: ModelRequest
+ }
+ 
+ export type SlackMessage = {
+@@ -589,16 +594,43 @@ export const workflows = {
+   }
+ }
+ 
+-/** A principal as iron-control holds it: who a proxy's credentials act for. */
+-export type Principal = {
+-  foreignId: string
+-  name: string
++type Principal = {
++  foreignId: string | null
++  name: string | null
+   kind: string
+   slackUserId: string | null
+   slackTeamId: string | null
+   slackEmail: string | null
+ }
+ 
++/** Match the opaque id signed into the cell to its actual Console identity.
++ * Linked Slack users can have a null foreign id. Match their Slack subject
++ * too, and never infer a requester from the expected speaker or their name. */
++async function turnPrincipal(admin: Awaited<ReturnType<typeof consoleSession>>, id: string) {
++  const { data } = await admin.ok('GET', `/api/v1/console/principals/${encodeURIComponent(id)}`)
++  if (data.id !== id || (!data.foreign_id && !data.slack_user_id)) throw new Error(`unidentified principal ${id}`)
++  const rows: Principal[] = await ironControlDb`
++    select p.foreign_id as "foreignId", p.name, p.kind,
++      coalesce(p.slack_user_id, ui.subject) as "slackUserId",
++      coalesce(p.slack_team_id, ui.team_id) as "slackTeamId",
++      coalesce(p.slack_email, u.email) as "slackEmail"
++    from principals p
++    left join users u on u.id = p.console_user_id
++    left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
++    where p.kind = ${data.kind} and p.foreign_id is not distinct from ${data.foreign_id}
++      and coalesce(p.slack_user_id, ui.subject) is not distinct from ${data.slack_user_id}`
++  if (rows.length !== 1 || !rows[0]) throw new Error(`missing or ambiguous principal ${id}`)
++  return rows[0]
++}
++
++export function identityProbe(text: string): Script {
++  return model.runsCell(`return {
++    execution: context.turn.execution_id,
++    principal: context.sandbox.principal_id,
++    requester: context.turn.requester
++  }`, text)
++}
++
+ /**
+  * What the control plane registered in iron-control, the source of every
+  * sandbox proxy's credentials and grants.
+@@ -606,28 +638,29 @@ export type Principal = {
+ export const ironControl = {
+   /** The console API, called as an operator with the key api-rs administers it with. */
+   api: operatorApi(consoleUrl, consoleApiKey),
+-  /** The principals a sandbox's proxy acts for: the conversation, and the requester if one is bound. */
+-  async proxy(sandboxId: string): Promise<{ principal: Principal; requester: Principal | null }> {
+-    const [proxy] = await ironControlDb`
+-      select principal_id, requester_principal_id from proxies where name = ${sandboxId}`
+-    if (!proxy) throw new Error(`iron-control has no proxy for sandbox ${sandboxId}`)
+-    const [principal, requester] = await Promise.all(
+-      [proxy.principal_id, proxy.requester_principal_id].map(async id => {
+-        if (id === null) return null
+-        const [row]: Principal[] = await ironControlDb`
+-          select p.foreign_id as "foreignId", p.name, p.kind,
+-            coalesce(p.slack_user_id, ui.subject) as "slackUserId",
+-            coalesce(p.slack_team_id, ui.team_id) as "slackTeamId",
+-            coalesce(p.slack_email, u.email) as "slackEmail"
+-          from principals p
+-          left join users u on u.id = p.console_user_id
+-          left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
+-          where p.id = ${id}`
+-        return row ?? null
+-      })
+-    )
+-    if (!principal) throw new Error(`proxy for sandbox ${sandboxId} has no principal`)
+-    return { principal, requester: requester ?? null }
++  /** The identities the executor actually received in a signed turn.
++   * A subsequent request can replay previous cells. Match the execution. */
++  async turn(script: Script, executionId: string) {
++    const results = (await model.toolOutputs(script)).map(value => JSON.parse(value))
++      .filter(value => value.execution === executionId)
++    if (results.length !== 1 || !results[0].principal || results[0].requester === undefined) {
++      throw new Error(`missing or ambiguous Code Mode identity for ${executionId}`)
++    }
++    const { principal, requester } = results[0]
++    const admin = await consoleSession(consoleAdminEmail, consoleAdminPassword)
++    return {
++      principal: await turnPrincipal(admin, principal),
++      requester: requester === null ? null : await turnPrincipal(admin, requester)
++    }
++  },
++  /** Credentials and SSH grants apply to the workflow agent's proxy principal. */
++  async proxyPrincipalId(sandboxId: string): Promise<string> {
++    const [row] = await ironControlDb`
++      select p.foreign_id from proxies x join principals p on p.id = x.principal_id
++      where x.name = ${sandboxId}`
++    if (!row?.foreign_id) throw new Error(`missing proxy principal for sandbox ${sandboxId}`)
++    const { data } = await this.api.ok('GET', `/api/v1/principals/lookup/${encodeURIComponent(row.foreign_id)}`)
++    return data.id
+   },
+   /** The UTC timestamp proxy-sync includes in the applied configuration hash. */
+   async handAssignedAt(id: string): Promise<string> {
+@@ -645,19 +678,17 @@ export const ironControl = {
+     const { data } = await this.api.ok('GET', `/api/v1/principals/lookup/${encodeURIComponent(row.foreignId)}`)
+     return data.id
+   },
+-  /** The principal for a Slack user, if iron-control has one. */
+-  async slackUser(user: SlackUser): Promise<Principal | undefined> {
+-    const [row]: Principal[] = await ironControlDb`
+-      select p.foreign_id as "foreignId", p.name, p.kind,
+-        coalesce(p.slack_user_id, ui.subject) as "slackUserId",
+-        coalesce(p.slack_team_id, ui.team_id) as "slackTeamId",
+-        coalesce(p.slack_email, u.email) as "slackEmail"
+-      from principals p
+-      left join users u on u.id = p.console_user_id
+-      left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
+-      where p.slack_user_id = ${user.id} or ui.subject = ${user.id}
+-      limit 1`
+-    return row
++  /** A Slack Connect user must have no stored email on any linked principal. */
++  async hasSlackEmail(user: SlackUser): Promise<boolean> {
++    const [row] = await ironControlDb`
++      select exists (
++        select from principals p
++        left join users u on u.id = p.console_user_id
++        left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
++        where (p.slack_user_id = ${user.id} or ui.subject = ${user.id})
++          and (p.slack_email is not null or u.email is not null)
++      ) as found`
++    return row.found
+   }
+ }
+ 
+@@ -1026,6 +1057,19 @@ export class Thread {
+       const execution = executions[index]
+       return execution && isTerminal(execution.status) ? execution : undefined
+     })
++    const reply = await this.finalReply(index, execution)
++    const sandbox = await sandboxForExecution(this.key, execution.execution_id)
++    const token = this.scripts[index]
++    return {
++      reply: reply.text ?? '',
++      context: replyContext(reply),
++      execution,
++      sandbox,
++      request: token ? (await modelRequests(token))[0] : undefined
++    }
++  }
++
++  private async finalReply(index: number, execution: Execution): Promise<SlackMessage> {
+     // A failure names the execution and the replies so far, so it can be read without the stack.
+     const seen = `execution ${JSON.stringify(execution)}`
+     let lastReplies: SlackMessage[] = []
+@@ -1038,25 +1082,12 @@ export class Thread {
+     if (replies.length !== 1) {
+       throw new Error(`turn ${index + 1} of ${this.key} produced ${replies.length} replies: ${JSON.stringify(replies)}`)
+     }
+-    const sandbox = await sandboxForExecution(this.key, execution.execution_id)
+-    const token = this.scripts[index]
+-    return {
+-      reply: replies[0]!.text ?? '',
+-      context: replyContext(replies[0]!),
+-      execution,
+-      sandbox,
+-      request: token ? (await modelRequests(token))[0] : undefined
+-    }
++    return replies[0]!
+   }
+ 
+-  /**
+-   * Waits for the next turn of a `nanocode` thread. Those turns run in
+-   * centaur-brain and leave no `session_executions` or `session_events` rows,
+-   * so the turn's completion and first-token latency come from the session
+-   * event stream api-rs proxies from the brain, and its reply from Slack as
+-   * nextTurn reads it. A turn must produce exactly one reply.
+-   */
+-  async nextBrainTurn(): Promise<BrainTurn> {
++  /** Brain runs are observable through the session event stream, even
++   * when a cancelled turn has no reply or overlapping turns share one thread. */
++  async nextBrainExecution() {
+     const index = this.turnsSeen++
+     const trigger = this.triggers[index]
+     if (!trigger) throw new Error(`turn ${index + 1} was never triggered in ${this.key}`)
+@@ -1096,35 +1127,32 @@ export class Thread {
+       status,
+       error: typeof payload?.error === 'string' ? payload.error : null
+     }
++    const executionIds = events.filter(event => event.event === 'session.execution_started')
++      .map(eventExecutionId).filter((id): id is string => !!id)
++    const steerIds = events.filter(event =>
++      event.event === 'session.user_message' && JSON.parse(event.data).steered === true
++    ).map(eventExecutionId).filter((id): id is string => !!id)
++    return { index, execution, executionIds, steerIds, turnEvents }
++  }
++
++  async nextBrainTurn(): Promise<BrainTurn> {
++    const { index, execution, executionIds, steerIds, turnEvents } = await this.nextBrainExecution()
+     const firstToken = turnEvents.find(event => event.event === 'session.first_token')
+-    const latencyMs = firstToken ? JSON.parse(firstToken.data)?.latency_ms : undefined
+-    if (typeof latencyMs !== 'number') {
++    const firstTokenMs = firstToken ? JSON.parse(firstToken.data)?.latency_ms : undefined
++    if (execution.status === 'completed' && typeof firstTokenMs !== 'number') {
+       throw new Error(`turn ${index + 1} of ${this.key} recorded no first token: ${JSON.stringify(turnEvents)}`)
+     }
+-
+-    // A failure names the execution and the replies so far, so it can be read without the stack.
+-    const seen = `execution ${JSON.stringify(execution)}`
+-    let lastReplies: SlackMessage[] = []
+-    const replies = await eventually(`reply to turn ${index + 1} of ${this.key}`, renderTimeoutMs, async () => {
+-      lastReplies = await this.repliesTo(index)
+-      return lastReplies.length > 0 && lastReplies.every(reply => !reply.streaming) ? lastReplies : undefined
+-    }).catch(error => {
+-      throw new Error(`${error.message}; ${seen}; replies ${JSON.stringify(lastReplies.map(({ ts, text, streaming }) => ({ ts, text, streaming })))}`)
+-    })
+-    if (replies.length !== 1) {
+-      throw new Error(`turn ${index + 1} of ${this.key} produced ${replies.length} replies: ${JSON.stringify(replies)}`)
++    const reply = await this.finalReply(index, execution)
++    const token = this.scripts[index]
++    return {
++      reply: reply.text ?? '',
++      context: replyContext(reply),
++      execution,
++      firstTokenMs,
++      executionIds,
++      steerIds,
++      request: token ? (await modelRequests(token))[0] : undefined
+     }
+-    return { reply: replies[0]!.text ?? '', context: replyContext(replies[0]!), execution, firstTokenMs: latencyMs }
+-  }
+-
+-  async nextCancelledExecution(): Promise<Execution> {
+-    const index = this.turnsSeen++
+-    return eventually(`cancelled execution ${index + 1} of ${this.key}`, turnTimeoutMs, async () => {
+-      const execution = (await this.executions())[index]
+-      if (!execution || !isTerminal(execution.status)) return undefined
+-      if (execution.status !== 'cancelled') throw new Error(`expected cancellation, got ${JSON.stringify(execution)}`)
+-      return execution
+-    })
+   }
+ 
+   /** Every bot message in the conversation so far, oldest first. */
+diff --git a/e2e/tests/api-clients.test.ts b/e2e/tests/api-clients.test.ts
+index 0bbd52c5fa4cfa8817de37721531460784973618..bdd437b9b10aecfa20c63671aa6d5a672252342d 100644
+--- a/e2e/tests/api-clients.test.ts
++++ b/e2e/tests/api-clients.test.ts
+@@ -5,9 +5,7 @@
+ // disabling it revokes all access.
+ import { randomUUID } from 'node:crypto'
+ import { expect, test } from 'bun:test'
+-import { apiClients, ironControl, model, releaseSandboxesAfterAll, turnTimeoutMs } from '../lib'
+-
+-releaseSandboxesAfterAll()
++import { apiClients, db, identityProbe, ironControl, model, turnTimeoutMs, type Script } from '../lib'
+ 
+ const sessionPath = (key: string) => `/api/session/${encodeURIComponent(key)}`
+ 
+@@ -19,34 +17,39 @@ test('an API client runs a turn as its principal, only in its own namespace', as
+   const session = apiClients.as(token.body.access_token)
+ 
+   const key = `api:${client.clientId}:${randomUUID()}`
+-  const created = await session.ok('POST', sessionPath(key), { harness_type: 'codex' })
++  const created = await session.ok('POST', sessionPath(key), { harness_type: 'nanocode' })
+   expect(created.iron_control_principal).toBe(client.principalId)
+ 
+   for (const other of [`api:acl_other:${randomUUID()}`, `e2e-api:${randomUUID()}`]) {
+-    const { status } = await session.request('POST', sessionPath(other), { harness_type: 'codex' })
++    const { status } = await session.request('POST', sessionPath(other), { harness_type: 'nanocode' })
+     expect({ other, status }).toEqual({ other, status: 403 })
+   }
+   expect((await session.request('POST', '/api/sandboxes/drain')).status).toBe(403)
+ 
++  const execute = async (script: Script) => {
++    await model.register(script)
++    const text = `Say hello. ${script.token}`
++    await session.ok('POST', `${sessionPath(key)}/messages`, {
++      messages: [{ role: 'user', parts: [{ type: 'text', text }] }]
++    })
++    const execution = await session.ok('POST', `${sessionPath(key)}/execute`, {
++      input_lines: [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text }] } })]
++    })
++    const events = await session.events(key, execution.execution_id)
++    expect(events.at(-1)?.event).toBe('session.execution_completed')
++    expect(events.some(event => event.event === 'session.sandbox_ready')).toBe(false)
++    return execution.execution_id
++  }
+   const script = model.says('Hello from the API client.')
+-  await model.register(script)
+-  const text = `Say hello. ${script.token}`
+-  await session.ok('POST', `${sessionPath(key)}/messages`, {
+-    messages: [{ role: 'user', parts: [{ type: 'text', text }] }]
+-  })
+-  const execution = await session.ok('POST', `${sessionPath(key)}/execute`, {
+-    input_lines: [JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text }] } })]
+-  })
+-  const events = await session.events(key, execution.execution_id)
+-
+-  expect(events.at(-1)?.event).toBe('session.execution_completed')
+-  const ready = events.find(event => event.event === 'session.sandbox_ready')
+-  if (!ready) throw new Error(`the turn recorded no ready sandbox: ${JSON.stringify(events)}`)
+-  const proxy = await ironControl.proxy(JSON.parse(ready.data).sandbox_id)
+-  expect(proxy.principal.foreignId).toBe(client.principalForeignId)
+-  expect(proxy.requester).toBeNull()
++  await execute(script)
+   expect(await model.requests(script)).toHaveLength(1)
+ 
++  const probe = identityProbe('Checked my principal.')
++  const identity = await ironControl.turn(probe, await execute(probe))
++  expect(identity.principal.foreignId).toBe(client.principalForeignId)
++  expect(identity.requester).toBeNull()
++  expect(await db`select 1 from session_executions where thread_key = ${key}`).toHaveLength(0)
++
+   const rotated = await apiClients.rotate(client)
+   expect((await session.request('GET', sessionPath(key))).status).toBe(401)
+   expect((await apiClients.token(client)).status).toBe(401)
+@@ -68,7 +71,7 @@ test('an API client token carries only the scopes it asked for', async () => {
+   expect(token.body.scope).toBe('sessions:read')
+   const session = apiClients.as(token.body.access_token)
+   const { status } = await session.request('POST', sessionPath(`api:${client.clientId}:${randomUUID()}`), {
+-    harness_type: 'codex'
++    harness_type: 'nanocode'
+   })
+   expect(status).toBe(403)
+ 
+diff --git a/e2e/tests/context.test.ts b/e2e/tests/context.test.ts
+index d86991f0b1d57dedfcab90bddcc43a625c052bdd..fd54126e78e27173f99449b382c742d25358df1d 100644
+--- a/e2e/tests/context.test.ts
++++ b/e2e/tests/context.test.ts
+@@ -11,19 +11,17 @@ import {
+   USER_B,
+   ironControl,
+   model,
+-  releaseSandboxesAfterAll,
++  identityProbe,
+   slack,
+   turnTimeoutMs
+ } from '../lib'
+ 
+-releaseSandboxesAfterAll()
+-
+ test.concurrent('a first mention mid-thread brings the thread so far', async () => {
+   const root = await slack.post('Root context for the thread.')
+   await slack.post('First earlier reply.', { threadTs: root })
+   await slack.post('Second earlier reply.', { threadTs: root, as: USER_B })
+-  const thread = await slack.mention('--codex Summarize the thread.', model.says('Summary.'), { threadTs: root })
+-  const turn = await thread.nextTurn()
++  const thread = await slack.mention('Summarize the thread.', model.says('Summary.'), { threadTs: root })
++  const turn = await thread.nextBrainTurn()
+ 
+   expect(turn.reply).toBe('Summary.')
+   for (const text of ['Root context for the thread.', 'First earlier reply.', 'Second earlier reply.']) {
+@@ -32,11 +30,11 @@ test.concurrent('a first mention mid-thread brings the thread so far', async ()
+ }, 2 * turnTimeoutMs)
+ 
+ test.concurrent('replies the bot was not mentioned in reach its next turn', async () => {
+-  const thread = await slack.mention('--codex Start here.', model.says('Started.'))
+-  await thread.nextTurn()
++  const thread = await slack.mention('Start here.', model.says('Started.'))
++  await thread.nextBrainTurn()
+   await thread.post('A detail added without a mention.', { as: USER_B })
+   await thread.mention('Now use it.', model.says('Used.'))
+-  const second = await thread.nextTurn()
++  const second = await thread.nextBrainTurn()
+ 
+   expect(second.reply).toBe('Used.')
+   expect(second.request?.userMessage).toContain('A detail added without a mention.')
+@@ -47,8 +45,8 @@ test.concurrent('replies the bot was not mentioned in reach its next turn', asyn
+ 
+ test.concurrent('a mention that starts a thread leaves earlier channel messages out', async () => {
+   await slack.post('Unrelated channel chatter.')
+-  const thread = await slack.mention('--codex Answer only this.', model.says('Answered.'))
+-  const turn = await thread.nextTurn()
++  const thread = await slack.mention('Answer only this.', model.says('Answered.'))
++  const turn = await thread.nextBrainTurn()
+ 
+   expect(turn.reply).toBe('Answered.')
+   expect(turn.request?.prompt).not.toContain('Unrelated channel chatter.')
+@@ -56,23 +54,26 @@ test.concurrent('a mention that starts a thread leaves earlier channel messages
+ 
+ test.concurrent('a DM is one conversation that acts for its user', async () => {
+   const dm = await slack.dm('Hello there.', model.says('Hi.'))
+-  const first = await dm.nextTurn()
+-  await dm.mention('And again.', model.says('Hi again.'))
+-  const second = await dm.nextTurn()
++  const first = await dm.nextBrainTurn()
++  const script = identityProbe('Hi again.')
++  await dm.mention('And again.', script)
++  const second = await dm.nextBrainTurn()
+ 
+   expect([first.reply, second.reply]).toEqual(['Hi.', 'Hi again.'])
+-  expect(second.sandbox.id).toBe(first.sandbox.id)
++  expect(second.executionIds).toEqual([first.execution.execution_id, second.execution.execution_id])
++  expect(await dm.sandboxes()).toHaveLength(0)
+   expect(second.request?.assistantTurns).toContain('Hi.')
+-  const proxy = await ironControl.proxy(second.sandbox.id)
+-  expect(proxy.principal).toMatchObject({ kind: 'user', slackUserId: USER.id, slackTeamId: TEAM.id, slackEmail: USER.email })
+-  expect(proxy.requester).toBeNull()
++  const identity = await ironControl.turn(script, second.execution.execution_id)
++  expect(identity.principal).toMatchObject({ kind: 'user', slackUserId: USER.id, slackTeamId: TEAM.id, slackEmail: USER.email })
++  expect(identity.requester).toBeNull()
+ }, 3 * turnTimeoutMs)
+ 
+ test.concurrent("a Slack Connect partner's DM keeps their email out of iron-control", async () => {
+-  const dm = await slack.dm('Hello from the partner org.', model.says('Hello, partner.'), { as: EXTERNAL_USER })
+-  const turn = await dm.nextTurn()
++  const script = identityProbe('Hello, partner.')
++  const dm = await slack.dm('Hello from the partner org.', script, { as: EXTERNAL_USER })
++  const turn = await dm.nextBrainTurn()
+ 
+   expect(turn.reply).toBe('Hello, partner.')
+-  const proxy = await ironControl.proxy(turn.sandbox.id)
+-  expect(proxy.principal).toMatchObject({ kind: 'external_slack_user', slackUserId: EXTERNAL_USER.id, slackTeamId: EXTERNAL_TEAM.id, slackEmail: null })
++  const identity = await ironControl.turn(script, turn.execution.execution_id)
++  expect(identity.principal).toMatchObject({ kind: 'external_slack_user', slackUserId: EXTERNAL_USER.id, slackTeamId: EXTERNAL_TEAM.id, slackEmail: null })
+ }, 2 * turnTimeoutMs)
+diff --git a/e2e/tests/credentials.test.ts b/e2e/tests/credentials.test.ts
+index 257779672ab9da36b84e38aa851b826e4fd5dfd7..ebec40a21d8b70bcd023c1cc0580e821e3bd7dad 100644
+--- a/e2e/tests/credentials.test.ts
++++ b/e2e/tests/credentials.test.ts
+@@ -78,18 +78,14 @@ test('granted, rotated, and revoked credentials reach a running sandbox', async
+         rules: [{ host: ECHO_HOST, paths: ['/_e2e/echo/*'] }]
+       }
+     })
+-  const { principal } = await ironControl.proxy(sandbox.id)
+-  const { data: principalRecord } = await consoleApi.ok(
+-    'GET',
+-    `/api/v1/principals/lookup/${encodeURIComponent(principal.foreignId)}`
+-  )
++  const principalId = await ironControl.proxyPrincipalId(sandbox.id)
+ 
+   const granted = `e2e-granted-${randomUUID().slice(0, 8)}`
+   let grantId = ''
+   expect(await credentialAfter(async () => {
+     const { data: secret } = await upsertSecret(granted)
+     const { data: grant } = await consoleApi.ok('POST', '/api/v1/grants', {
+-      data: { principal_id: principalRecord.id, static_secret_id: secret.id }
++      data: { principal_id: principalId, static_secret_id: secret.id }
+     })
+     grantId = grant.id
+   })).toBe(granted)
+diff --git a/e2e/tests/identity.test.ts b/e2e/tests/identity.test.ts
+index 238b67970ce5e0a24d3112fb259a4ed75bac2e90..3b43233cbba3da9bcaa1d71ff3cb82d3773daf7d 100644
+--- a/e2e/tests/identity.test.ts
++++ b/e2e/tests/identity.test.ts
+@@ -1,48 +1,34 @@
+-// Who a Slack turn runs as. slackbotv2 resolves the sender's Slack profile into
+-// the requester context the model sees, and api-rs binds the sender to the
+-// sandbox's proxy in iron-control as its requester, so credentials act for the
+-// person who asked rather than whoever started the thread. A Slack Connect
+-// partner's turn binds no requester, and iron-control never records their
+-// email.
++// The model sees the speaker. The signed Code Mode turn keeps only the
++// channel's authority, even on the first mention by a verified member.
+ import { expect, test } from 'bun:test'
+-import {
+-  EXTERNAL_USER,
+-  TEAM,
+-  USER,
+-  USER_B,
+-  ironControl,
+-  model,
+-  releaseSandboxesAfterAll,
+-  slack,
+-  turnTimeoutMs,
+-  type SlackUser
+-} from '../lib'
++import { CHANNEL, EXTERNAL_USER, USER, USER_B, ironControl, identityProbe, slack, turnTimeoutMs } from '../lib'
+ 
+-releaseSandboxesAfterAll()
+-
+-/** The requester iron-control should bind for a home-workspace user. */
+-function requester(user: SlackUser) {
+-  return { slackUserId: user.id, slackTeamId: TEAM.id, slackEmail: user.email }
++const room = {
++  principal: { kind: 'slack_channel', name: `Slack Channel #${CHANNEL.name}` },
++  requester: null
+ }
+ 
+-test.concurrent('a mention runs as the Slack user who sent it', async () => {
+-  const thread = await slack.mention('--codex Who am I?', model.says('Hello.'))
+-  const turn = await thread.nextTurn()
++test.concurrent('a mention identifies the speaker and uses channel access', async () => {
++  const script = identityProbe('Hello.')
++  const thread = await slack.mention('Who am I?', script)
++  const turn = await thread.nextBrainTurn()
+ 
+   const message = turn.request?.userMessage
+   expect(message).toContain(`Slack user ID: ${USER.id}`)
+   expect(message).toContain(`GitHub handle from Slack profile: @${USER.github}`)
+   expect(message).toContain(`Prompted by: @${USER.github}`)
+-  const proxy = await ironControl.proxy(turn.sandbox.id)
+-  expect(proxy.principal).toMatchObject({ kind: 'slack_channel', name: 'Slack Channel #centaur-e2e' })
+-  expect(proxy.requester).toMatchObject(requester(USER))
++  expect(await ironControl.turn(script, turn.execution.execution_id)).toMatchObject(room)
+ }, 2 * turnTimeoutMs)
+ 
+-test.concurrent('a reply from another user runs as that user', async () => {
+-  const thread = await slack.mention('--codex Start this.', model.says('Started.'))
+-  const first = await thread.nextTurn()
+-  await thread.mention('Now I will take it from here.', model.says('Continuing.'), { as: USER_B })
+-  const second = await thread.nextTurn()
++test.concurrent('a reply changes the speaker and keeps channel access', async () => {
++  const start = identityProbe('Started.')
++  const thread = await slack.mention('Start this.', start)
++  const first = await thread.nextBrainTurn()
++  const initial = await ironControl.turn(start, first.execution.execution_id)
++  expect(initial).toMatchObject(room)
++  const reply = identityProbe('Continuing.')
++  await thread.mention('Now I will take it from here.', reply, { as: USER_B })
++  const second = await thread.nextBrainTurn()
+ 
+   // USER_B has no GitHub handle on their profile, so attribution falls back
+   // to their Slack display name.
+@@ -51,20 +37,25 @@ test.concurrent('a reply from another user runs as that user', async () => {
+   expect(message).toContain('GitHub handle from Slack profile: unavailable')
+   expect(message).toContain(`Prompted by: ${USER_B.displayName}`)
+   expect(message).not.toContain(`@${USER.github}`)
+-  expect(second.sandbox.id).toBe(first.sandbox.id)
+-  expect((await ironControl.proxy(second.sandbox.id)).requester).toMatchObject(requester(USER_B))
++  expect(second.executionIds).toEqual([first.execution.execution_id, second.execution.execution_id])
++  expect(await thread.sandboxes()).toHaveLength(0)
++  expect(await ironControl.turn(reply, second.execution.execution_id)).toEqual(initial)
+ }, 3 * turnTimeoutMs)
+ 
+ test.concurrent('a reply from a Slack Connect partner runs without a requester', async () => {
+-  const thread = await slack.mention('--codex Start this.', model.says('Started.'))
+-  const first = await thread.nextTurn()
+-  expect((await ironControl.proxy(first.sandbox.id)).requester).toMatchObject(requester(USER))
++  const start = identityProbe('Started.')
++  const thread = await slack.mention('Start this.', start)
++  const first = await thread.nextBrainTurn()
++  const initial = await ironControl.turn(start, first.execution.execution_id)
++  expect(initial).toMatchObject(room)
+ 
+-  await thread.mention('Adding our side.', model.says('Noted.'), { as: EXTERNAL_USER })
+-  const second = await thread.nextTurn()
++  const reply = identityProbe('Noted.')
++  await thread.mention('Adding our side.', reply, { as: EXTERNAL_USER })
++  const second = await thread.nextBrainTurn()
+ 
+   expect(second.request?.userMessage).toContain(`Slack user ID: ${EXTERNAL_USER.id}`)
+-  expect(second.sandbox.id).toBe(first.sandbox.id)
+-  expect((await ironControl.proxy(second.sandbox.id)).requester).toBeNull()
+-  expect((await ironControl.slackUser(EXTERNAL_USER))?.slackEmail ?? null).toBeNull()
++  expect(second.executionIds).toEqual([first.execution.execution_id, second.execution.execution_id])
++  expect(await thread.sandboxes()).toHaveLength(0)
++  expect(await ironControl.turn(reply, second.execution.execution_id)).toEqual(initial)
++  expect(await ironControl.hasSlackEmail(EXTERNAL_USER)).toBe(false)
+ }, 3 * turnTimeoutMs)
+diff --git a/e2e/tests/ssh.test.ts b/e2e/tests/ssh.test.ts
+index 756502698a2c2441a4cea94fe329c215e7ce51e2..24e20a775aa78adc23ad034484d068f445728249 100644
+--- a/e2e/tests/ssh.test.ts
++++ b/e2e/tests/ssh.test.ts
+@@ -45,13 +45,9 @@ async function createKey(): Promise<{ id: string; publicKey: string }> {
+ 
+ /** Grants the key to the principal of the thread's sandbox proxy; returns the grant id. */
+ async function grantToConversation(sandboxId: string, keyId: string): Promise<string> {
+-  const { principal } = await ironControl.proxy(sandboxId)
+-  const { data: record } = await consoleApi.ok(
+-    'GET',
+-    `/api/v1/principals/lookup/${encodeURIComponent(principal.foreignId)}`
+-  )
++  const principalId = await ironControl.proxyPrincipalId(sandboxId)
+   const { data: grant } = await consoleApi.ok('POST', '/api/v1/grants', {
+-    data: { principal_id: record.id, ssh_key_secret_id: keyId }
++    data: { principal_id: principalId, ssh_key_secret_id: keyId }
+   })
+   return grant.id
+ }
+diff --git a/e2e/tests/turns.test.ts b/e2e/tests/turns.test.ts
+index 0fe2255145c5e25d9b5682ecbb340cba5179bccb..0a1cc7cefc8fee9cfad0c77a2f0d2d3b2ffdc052 100644
+--- a/e2e/tests/turns.test.ts
++++ b/e2e/tests/turns.test.ts
+@@ -1,39 +1,49 @@
+ // How a turn ends, and what reaches it while it runs. Every outcome must leave
+ // one visible reply: an answer, a failure the provider reported, or an answer
+-// with no text. The same speaker can steer a running turn. Another speaker
+-// gets a separate turn. Slack marks a steer until it is answered and restores
+-// the original status. Replies without a mention neither steer nor stop it.
++// with no text. The speaker or a teammate can steer a turn that has not
++// used personal access. A partner gets a separate turn. Slack marks a steer
++// until it is answered and restores the original status. Replies without a
++// mention neither steer nor stop a running turn.
+ // A mentioned stop ends the turn silently, without an interruption notice.
+ import { expect, test } from 'bun:test'
+-import { USER_B, eventually, model, releaseSandboxesAfterAll, slack, turnTimeoutMs, type Channel } from '../lib'
++import { EXTERNAL_USER, USER, USER_B, eventually, model, releaseSandboxesAfterAll, slack, turnTimeoutMs, type Channel } from '../lib'
+ 
+ releaseSandboxesAfterAll()
+ 
+ const STEERING_REACTION = 'hourglass_flowing_sand'
+ 
+ test.concurrent('an answer with no text still ends the turn visibly', async () => {
+-  const thread = await slack.mention('--codex Say nothing.', model.says(''))
+-  const turn = await thread.nextTurn()
+-
+-  expect(turn.execution.status).toBe('completed')
+-  expect(turn.reply).toContain('no final text')
++  const empty = model.says('')
++  const thread = await slack.mention('Say nothing.', empty)
++  const { execution, turnEvents } = await thread.nextBrainExecution()
++  const requests = await model.requests(empty)
++  expect(requests).toHaveLength(2)
++  expect(requests[1]?.prompt).toContain('<empty_response>')
++  expect(execution.status).toBe('completed')
++  expect(turnEvents.some(event => event.event === 'session.first_token')).toBe(false)
++  const replies = await eventually('the empty-answer notice', turnTimeoutMs, async () => {
++    const messages = await thread.botReplies()
++    return messages.length && messages.every(message => !message.streaming) ? messages : undefined
++  })
++  expect(replies).toHaveLength(1)
++  expect(replies[0]?.text).toContain('no final text')
+ }, 2 * turnTimeoutMs)
+ 
+ test.concurrent('a provider failure shows in the reply', async () => {
+   const failure = model.fails({ status: 400, type: 'invalid_request_error', message: 'e2e scripted provider failure' })
+-  const thread = await slack.mention('--claude Try this.', failure)
+-  const turn = await thread.nextTurn()
++  const thread = await slack.mention('--sonnet Try this.', failure)
++  const turn = await thread.nextBrainTurn()
+ 
+   expect(turn.reply).toContain('e2e scripted provider failure')
+ }, 2 * turnTimeoutMs)
+ 
+ test.concurrent('replies without a mention neither steer nor stop a running turn', async () => {
+   const answer = model.says('Done anyway.', { delayMs: 5_000 })
+-  const thread = await slack.mention('--codex Work on this.', answer)
++  const thread = await slack.mention('Work on this.', answer)
+   await thread.inFlight()
+   await thread.post('One more constraint, no mention.')
+   await thread.post('stop')
+-  const turn = await thread.nextTurn()
++  const turn = await thread.nextBrainTurn()
+ 
+   expect(turn.execution.status).toBe('completed')
+   expect(turn.reply).toBe('Done anyway.')
+@@ -43,10 +53,10 @@ test.concurrent('replies without a mention neither steer nor stop a running turn
+ }, 2 * turnTimeoutMs)
+ 
+ test.concurrent('a mentioned stop ends the turn without posting a reply', async () => {
+-  const thread = await slack.mention('--codex Work until stopped.', model.says('Never shown.', { delayMs: 60_000 }))
++  const thread = await slack.mention('Work until stopped.', model.says('Never shown.', { delayMs: 60_000 }))
+   await thread.inFlight()
+   await thread.interject('stop')
+-  const cancelled = await thread.nextCancelledExecution()
++  const { execution: cancelled } = await thread.nextBrainExecution()
+   expect(cancelled.status).toBe('cancelled')
+   // The render that owned the turn clears the status once it is done.
+   await eventually('the stopped turn to clear its status', 60_000, async () =>
+@@ -58,35 +68,42 @@ test.concurrent('a mentioned stop ends the turn without posting a reply', async
+   // up as a second reply here.
+   const answer = model.says('Back to work.')
+   await thread.mention('Start again.', answer)
+-  const turn = await thread.nextTurn()
++  const turn = await thread.nextBrainTurn()
+   expect(turn.reply).toBe('Back to work.')
+   expect((await thread.botReplies()).map(reply => reply.text)).toEqual(['Back to work.'])
+ }, 3 * turnTimeoutMs)
+ 
+-for (const harness of ['codex', 'claude'] as const) {
+-  test.concurrent(`${harness}: the original speaker can steer a turn, marked until the answer`, async () => {
+-    const first = model.says('First part.', { delayMs: 5_000 })
+-    const thread = await slack.mention(`--${harness} Start a long task.`, first, { as: USER_B })
+-    await thread.inFlight()
+-    const steer = model.says('Steered answer.')
+-    const followUp = await thread.interject('Also handle this.', steer, { as: USER_B })
+-    await waitForReaction(thread.channel, followUp, true)
+-    const turn = await thread.nextTurn()
+-
+-    // The turn answers before and after taking the follow-up.
+-    expect(turn.reply).toContain('Steered answer.')
+-    expect((await thread.executions()).map(run => run.status)).toEqual(['completed'])
+-    const [steered] = await model.requests(steer)
+-    expect(steered?.userMessage).toContain('Also handle this.')
+-    expect(steered?.userMessage).toContain(`Slack user ID: ${USER_B.id}`)
+-    await waitForReaction(thread.channel, followUp, false)
+-  }, 2 * turnTimeoutMs)
+-
+-  test.concurrent(`${harness}: another speaker's mention starts a separate turn`, async () => {
+-    const thread = await slack.mention(`--${harness} Start a long task.`, model.says('First part.', { delayMs: 5_000 }))
++for (const [provider, flag] of [['openai', '--nanocode'], ['anthropic', '--sonnet']] as const) {
++  for (const [who, speaker] of [['the original speaker', USER_B], ['a teammate', USER]] as const) {
++    test.concurrent(`${provider}: ${who} can steer a turn, marked until the answer`, async () => {
++      const first = model.says('First part.', { delayMs: 5_000 })
++      const thread = await slack.mention(`${flag} Start a long task.`, first, { as: speaker })
++      await thread.inFlight()
++      const steer = model.says('Steered answer.')
++      const followUp = await thread.interject('Also handle this.', steer, { as: USER_B })
++      await waitForReaction(thread.channel, followUp, true)
++      const turn = await thread.nextBrainTurn()
++
++      // The turn answers before and after taking the follow-up.
++      expect(turn.reply).toContain('Steered answer.')
++      expect(turn.execution.status).toBe('completed')
++      expect(turn.executionIds).toEqual([turn.execution.execution_id])
++      expect(turn.steerIds).toHaveLength(1)
++      expect(turn.steerIds).not.toContain(turn.execution.execution_id)
++      expect(turn.request?.provider).toBe(provider)
++      expect(await thread.executions()).toHaveLength(0)
++      const [steered] = await model.requests(steer)
++      expect(steered?.userMessage).toContain('Also handle this.')
++      expect(steered?.userMessage).toContain(`Slack user ID: ${USER_B.id}`)
++      await waitForReaction(thread.channel, followUp, false)
++    }, 2 * turnTimeoutMs)
++  }
++
++  test.concurrent(`${provider}: an external speaker's mention starts a separate turn`, async () => {
++    const thread = await slack.mention(`${flag} Start a long task.`, model.says('First part.', { delayMs: 5_000 }))
+     await thread.inFlight()
+     const followUp = model.says('Separate answer.')
+-    await thread.mention('Also handle this.', followUp, { as: USER_B })
++    await thread.mention('Also handle this.', followUp, { as: EXTERNAL_USER })
+ 
+     // Both mentions precede the first reply, so trigger timestamps cannot partition the replies.
+     const replies = await eventually('both speakers to receive replies', 2 * turnTimeoutMs, async () => {
+@@ -94,16 +111,21 @@ for (const harness of ['codex', 'claude'] as const) {
+       return messages.length >= 2 && messages.every(message => !message.streaming) ? messages : undefined
+     })
+     expect(replies.map(reply => reply.text)).toEqual(['First part.', 'Separate answer.'])
+-    expect((await thread.executions()).map(run => run.status)).toEqual(['completed', 'completed'])
++    const firstTurn = await thread.nextBrainExecution()
++    const secondTurn = await thread.nextBrainExecution()
++    expect([firstTurn, secondTurn].map(turn => turn.execution.status)).toEqual(['completed', 'completed'])
++    expect(secondTurn.steerIds).toEqual([])
++    expect(secondTurn.executionIds).toEqual([firstTurn.execution.execution_id, secondTurn.execution.execution_id])
++    expect(await thread.executions()).toHaveLength(0)
+     const [second] = await model.requests(followUp)
+     expect(second?.userMessage).toContain('Also handle this.')
+-    expect(second?.userMessage).toContain(`Slack user ID: ${USER_B.id}`)
++    expect(second?.userMessage).toContain(`Slack user ID: ${EXTERNAL_USER.id}`)
+   }, 3 * turnTimeoutMs)
+ }
+ 
+ test.concurrent('a steered turn shows its status again after the follow-up hides it', async () => {
+   const first = model.says('First part.', { delayMs: 20_000 })
+-  const thread = await slack.mention('--codex Start a long task.', first)
++  const thread = await slack.mention('Start a long task.', first)
+   await thread.inFlight()
+   const status = await eventually('the running turn to show a status', 15_000, async () =>
+     (await thread.status()) || undefined
+@@ -116,7 +138,7 @@ test.concurrent('a steered turn shows its status again after the follow-up hides
+     (await thread.status()) === status ? true : undefined
+   )
+ 
+-  const turn = await thread.nextTurn()
++  const turn = await thread.nextBrainTurn()
+   expect(turn.reply).toContain('Steered answer.')
+ }, 2 * turnTimeoutMs)
+ 
+diff --git a/e2e/tests/user-input.test.ts b/e2e/tests/user-input.test.ts
+index 72558ee92d90633df5a3c847f79478ceb1be7b8f..a3dd9fcdcfe75d4cff01e5d840eb3e7a191d7e45 100644
+--- a/e2e/tests/user-input.test.ts
++++ b/e2e/tests/user-input.test.ts
+@@ -1,8 +1,8 @@
+ import { expect, test } from 'bun:test'
+ import { api, eventually, model, slack, turnTimeoutMs, USER, USER_B } from '../lib'
+ 
+-for (const harness of ['codex', 'claudecode']) {
+-  test(`${harness} asks two native questions and continues the same execution`, async () => {
++for (const [provider, selection] of [['openai', '--nanocode'], ['anthropic', '--sonnet']] as const) {
++  test(`${provider} asks two native questions and continues the same execution`, async () => {
+     const script = model.asks([
+       { id: 'project', header: 'Project', question: 'Which project should own this work?', options: [
+         { label: 'API reliability', description: 'Improve the API service.' },
+@@ -12,8 +12,7 @@ for (const harness of ['codex', 'claudecode']) {
+         { label: 'Improve retries', description: 'Focus on request retry behavior.' },
+         { label: 'Improve monitoring', description: 'Focus on service visibility.' }
+       ] }
+-    ], `The ${harness} task continued with the supplied answers.`)
+-    const selection = harness === 'claudecode' ? '--sonnet' : '--codex'
++    ], `The ${provider} task continued with the supplied answers.`)
+     const thread = await slack.mention(`${selection} Ask the scoped questions, then continue.`, script)
+     const path = `/api/session/${encodeURIComponent(thread.key)}/user-input`
+     const request = await eventually('a durable native question request', turnTimeoutMs, async () => {
+@@ -48,11 +47,12 @@ for (const harness of ['codex', 'claudecode']) {
+ 
+     expect((await slack.click(thread.channel, card.ts, submit, { stateValues: both })).status).toBe(200)
+ 
+-    const turn = await thread.nextTurn()
++    const turn = await thread.nextBrainTurn()
+     expect(turn.execution.status).toBe('completed')
+     expect(turn.execution.execution_id).toBe(request.execution_id)
+     expect(turn.reply).toBe(script.text)
+-    expect(await thread.executions()).toHaveLength(1)
++    expect(turn.executionIds).toEqual([request.execution_id])
++    expect(await thread.executions()).toHaveLength(0)
+     expect(await thread.questionCards()).toHaveLength(1)
+     const resolved = await api.ok('GET', `${path}/${request.request_id}`)
+     expect(resolved.status).toBe('resolved')
+@@ -62,8 +62,9 @@ for (const harness of ['codex', 'claudecode']) {
+     })
+     const providerRequests = await model.requests(script)
+     expect(providerRequests).toHaveLength(2)
+-    if (harness === 'claudecode') expect(providerRequests[0]!.model).toBe('claude-sonnet-5-5')
+-    expect(JSON.stringify(providerRequests[1].body)).toContain('API reliability')
+-    expect(JSON.stringify(providerRequests[1].body)).toContain('duplicate work')
++    expect(providerRequests.every(entry => entry.provider === provider)).toBe(true)
++    if (provider === 'anthropic') expect(providerRequests[0]!.model).toBe('claude-sonnet-5-5')
++    expect(JSON.stringify(providerRequests[1]!.body)).toContain('API reliability')
++    expect(JSON.stringify(providerRequests[1]!.body)).toContain('duplicate work')
+   }, turnTimeoutMs)
+ }
+diff --git a/e2e/tests/workflows.test.ts b/e2e/tests/workflows.test.ts
+index c95dcf7a2839fcd884d71686799ec7519be8ac39..d3c612b4806bbfa2b5a42c781a441b7494eec9bf 100644
+--- a/e2e/tests/workflows.test.ts
++++ b/e2e/tests/workflows.test.ts
+@@ -9,10 +9,14 @@ import { randomUUID } from 'node:crypto'
+ import { expect, test } from 'bun:test'
+ import {
+   CHANNEL,
++  TEAM,
++  Thread,
+   USER,
+   USER_B,
+   api,
+   eventually,
++  identityProbe,
++  ironControl,
+   model,
+   providerCredentials,
+   releaseSandboxesAfterAll,
+@@ -196,6 +200,54 @@ async def handler(params, ctx):
+   expect(childRun.result.output.received).toEqual({ from_parent: true })
+ }, 600_000)
+ 
++test('a workflow can start a native channel thread without impersonating the owner', async () => {
++  // Register the channel in Console without relying on another test.
++  const warm = await slack.mention('Open a channel.', model.says('Ready.'))
++  await warm.nextBrainTurn()
++  const name = uniqueName('channel_thread')
++  await addWorkflow(name, `
++WORKFLOW_NAME = "${name}"
++WORKFLOW_PRINCIPAL = True
++SCHEDULE = {"schedule_id": WORKFLOW_NAME, "interval_seconds": 3600, "enabled": False, "input": {}}
++
++
++async def handler(params, ctx):
++    return await ctx.agent_turn(
++        params["prompt"], thread_key=params["thread"], principal="slack-channel-${CHANNEL.id.toLowerCase()}",
++        harness="nanocode", model="gpt-6.3-astra",
++        metadata={"slack_channel_id": "${CHANNEL.id}", "slack_thread_ts": params["ts"],
++                  "slack_user_id": "${USER.id}", "slack_team_id": "${TEAM.id}"},
++    )
++`)
++  try {
++    const ts = await slack.post('An automated event.')
++    const summary = identityProbe('Event summary.')
++    const thread = new Thread(CHANNEL, ts, summary)
++    await model.register(summary)
++    const started = await startRun(name, { ts, thread: thread.key, prompt: `Summarize this event. ${summary.token}` })
++    const run = await waitForRun(started.run_id, 'completed')
++    const initial = await thread.nextBrainExecution()
++    expect(run.result.output.result_text).toBe(summary.text)
++    expect(initial.execution.execution_id).toBe(run.result.output.execution_id)
++    const automation = await ironControl.turn(summary, initial.execution.execution_id)
++    expect(automation.principal.kind).toBe('slack_channel')
++    expect(automation.requester).toBeNull()
++
++    const reply = identityProbe('Human follow-up.')
++    await thread.mention('What happened?', reply, { as: USER })
++    const next = await thread.nextBrainTurn()
++    expect(next.reply).toBe(reply.text)
++    expect(next.executionIds).toEqual([initial.execution.execution_id, next.execution.execution_id])
++    expect(next.request?.assistantTurns).toContain(summary.text)
++    expect(next.request?.userMessage).toContain(`Slack user ID: ${USER.id}`)
++    expect(await ironControl.turn(reply, next.execution.execution_id)).toEqual(automation)
++    expect(await thread.sandboxes()).toHaveLength(0)
++    expect(await thread.executions()).toHaveLength(0)
++  } finally {
++    await workflows.uninstall(name)
++  }
++}, 600_000)
++
+ /** A workflow that posts what its input asks for to Slack and returns the posted message. */
+ function slackPoster(name: string, post: string): string {
+   return `
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index e682432a5653ebf9774345237e8ca3fcdaa30a48..336a90706289fdec6803393285b86582fe037658 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -2976,6 +2976,14 @@ async function syncThreadMessageToSession(
+     } else {
+       await thread.setState(update)
+     }
++    // Slack hides the status on each mention. Ordinary Brain steers have
++    // no execution-scoped delivery event, so use the confirmed append.
++    if (effectiveHarnessType === 'nanocode' && steering?.status === 'delivered' &&
++      !steering.started_by_api_client && steering.execution_id &&
++      latest.renderObligation?.executionId === steering.execution_id) {
++      const owner = openAssistantStatusTrackers.get(thread.id)
++      if (owner) await setTrackedAssistantStatus(thread, owner, owner.current, input.options, trace)
++    }
+     if (holdSteeringReaction) {
+       input.steeringReactions.hold(steeringReactionAck)
+       input.steeringReactionAck = undefined
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 1c326e2f3197a6a3a6a514eb3079d40aba72e955..49b3233859cf08f35fcbe44e67de89e6d50f158c 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -5658,6 +5658,37 @@ describe('slackbotv2', () => {
+     ])
+   })
+ 
++  it.each([
++    ['delivered', 'exe-1', 'Slack', true],
++    ['delivery_unknown', 'exe-1', 'Slack', false],
++    ['delivered', 'exe-1', 'API', false],
++    ['delivered', 'exe-other', 'Slack', false]
++  ] as const)('restores status only on a confirmed steer to the live Brain turn (%s, %s, %s)', async (
++    status, executionId, source, restored
++  ) => {
++    bot = createTestBot(interactiveHarnessOptions())
++    codexApi.autoRespond = false
++    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
++    const parent = await postUserMessage('Context before a native steer.')
++    const first = await sendMessage(`<@${BOT_USER_ID}> start running`, { threadTs: parent.ts })
++    await waitFor(() => codexApi.streamCount === 1)
++    const statuses = () => slackApi.calls.filter(call => call.method === 'assistant.threads.setStatus')
++      .map(call => stringField(call.body.status))
++    await waitFor(() => statuses().length === 1)
++    expect(codexApi.eventRequests[0]?.executionId).toBe('exe-1')
++    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
++    codexApi.nextAppendSteering = { status, execution_id: executionId, started_by_api_client: source === 'API' }
++    const steer = await sendMessage(`<@${BOT_USER_ID}> also handle this`, { threadTs: parent.ts })
++    await steer.finished()
++    expect(codexApi.nextAppendSteering).toBeNull()
++    expect(statuses()).toEqual(restored ? ['Thinking...', 'Thinking...'] : ['Thinking...'])
++
++    codexApi.emitOutputLines(threadKey(parent.ts), sampleCodexOutputLines('Only turn.'))
++    await first.finished()
++    expect(codexApi.executes).toHaveLength(1)
++    expect(statuses().at(-1)).toBe('')
++  })
++
+   it('restores the status when api-rs reports a steering delivery failure', async () => {
+     bot = createProductionDefaultTestBot()
+     codexApi.autoRespond = false

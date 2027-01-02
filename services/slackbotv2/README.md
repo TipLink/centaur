@@ -1,26 +1,29 @@
 # Slackbot v2
 
-## Claude prompt suggestions
+## Selecting a model
 
-Set `SLACKBOTV2_PROMPT_SUGGESTIONS_ENABLED=true` to opt in to Claude Code's
-native next-prompt suggestions. It defaults to false and requires
-`SLACKBOTV2_AGENT_VIEW_ENABLED=true` plus Slack's `assistant:write` scope.
-Remove any static suggested prompts from the Slack app configuration, since
-Slack rejects dynamic updates when static prompts are configured.
-Only Claude executions in direct messages request suggestions; other harnesses
-and channel conversations keep their existing behavior.
+The primary bot and named bots start interactive sessions on Nanocode.
+Brain must admit the conversation. A model name selects a model within
+Nanocode. For example, `--sonnet` selects a Claude model. `-rsn high`
+changes effort for one message. Leave the flag off the next message to
+use the configured effort again.
 
-Claude may return one suggestion after its answer, or none. It uses a separate
-background model request with the current conversation, so enabling this feature
-adds model usage. Centaur does not generate replacement suggestions. The answer
-streams immediately; optional suggestions are collected for a bounded period.
+`SLACKBOTV2_ENABLED_HARNESSES` must include `nanocode` when set. Other
+entries in an older list do not enable CLI agents. A channel assigned to
+a retired agent stays unavailable, even with `--nanocode`. Check its
+admission and permissions before changing its default. Let existing CLI
+threads finish on the matching version and use a fresh thread for new
+messages. A flag cannot migrate an existing conversation.
 
-Slack's native `assistant.threads.setSuggestedPrompts` feature displays these
-at the top of the Agent view's Messages tab. Clicking one follows Slack's normal
-message flow and does not guarantee continuation in the original thread.
-Centaur clears its prior suggestions when a newer DM message is accepted and
-ignores suggestions from older executions. Suggested-prompt writes are
-best-effort and cannot fail answer delivery.
+## Agent view
 
-References: [Claude prompt suggestions](https://code.claude.com/docs/en/interactive-mode#prompt-suggestions),
-[Slack suggested prompts](https://docs.slack.dev/reference/methods/assistant.threads.setSuggestedPrompts/).
+Agent view can show native status and stop controls. The optional
+suggested prompts came from a separate Claude Code prediction after an
+answer. Nanocode does not produce that event. Setting
+`SLACKBOTV2_PROMPT_SUGGESTIONS_ENABLED` or selecting a Claude model does
+not generate predictions. Account for this difference before moving DMs.
+The renderer still accepts eligible events during replay and clears
+outdated suggestions when a new message arrives.
+
+See [Claude prompt suggestions](https://code.claude.com/docs/en/interactive-mode#prompt-suggestions)
+and [Slack suggested prompts](https://docs.slack.dev/reference/methods/assistant.threads.setSuggestedPrompts/).

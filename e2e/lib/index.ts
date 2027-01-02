@@ -4,8 +4,8 @@
 // model server for what the harness actually asked its provider, and api-rs
 // and Kubernetes for operator actions and faults.
 //
-//   const thread = await slack.mention('--codex hi', model.says('Hello.'))
-//   const turn = await thread.nextTurn()
+//   const thread = await slack.mention('hi', model.says('Hello.'))
+//   const turn = await thread.nextBrainTurn()
 //   expect(turn.reply).toBe('Hello.')
 import { randomUUID } from 'node:crypto'
 import { afterAll } from 'bun:test'
@@ -15,6 +15,7 @@ import { BOT, CHANNEL, USER, type SlackUser } from '../fakes/slack-fixture'
 export {
   CHANNEL,
   DEFAULTS_CHANNEL,
+  NATIVE_DEFAULTS_CHANNEL,
   EXTERNAL_TEAM,
   EXTERNAL_USER,
   TEAM,
@@ -101,6 +102,17 @@ export type ModelRequest = {
 /** The sandbox that ran a turn, and how the control plane obtained it. */
 export type Sandbox = { id: string; harness: string; source: string }
 
+export async function sandboxForExecution(key: string, executionId: string): Promise<Sandbox> {
+  const [sandbox]: Sandbox[] = await db`
+    select payload->>'sandbox_id' as id, payload->>'harness_type' as harness,
+      payload->>'sandbox_ready_source' as source
+    from session_events
+    where thread_key = ${key} and execution_id = ${executionId} and event_type = 'session.sandbox_ready'
+    order by event_id desc limit 1`
+  if (!sandbox) throw new Error(`execution ${executionId} of ${key} recorded no ready sandbox`)
+  return sandbox
+}
+
 export type Turn = {
   /** Text of the turn's one Slack reply. */
   reply: string
@@ -116,9 +128,15 @@ export type Turn = {
 export type BrainTurn = {
   /** Text of the turn's one Slack reply. */
   reply: string
+  context: string
   execution: Execution
   /** The api-rs `session.first_token` latency the brain reported, in milliseconds. */
-  firstTokenMs: number
+  firstTokenMs?: number
+  /** Every started execution in the replay, excluding folded messages. */
+  executionIds: string[]
+  /** Messages incorporated into a running turn instead of starting their own. */
+  steerIds: string[]
+  request?: ModelRequest
 }
 
 export type SlackMessage = {
@@ -130,6 +148,14 @@ export type SlackMessage = {
   streaming?: boolean
   blocks?: Array<{ type?: string; block_id?: string; elements?: Array<{ text?: string; action_id?: string; value?: string }> }>
   reactions?: Array<{ name: string; users: string[] }>
+}
+
+function replyContext(message: SlackMessage): string {
+  return (message.blocks ?? [])
+    .filter(block => block.type === 'context')
+    .flatMap(block => block.elements ?? [])
+    .map(element => element.text ?? '')
+    .join(' ')
 }
 
 export type SuggestedPromptsCall = {
@@ -235,16 +261,11 @@ export const model = {
     }
     return [...outputs.values()]
   },
-  /** What the harness's shell tool returned for a `runs` script's command, as the model received it. */
+  /** Decode the shell output of every call, including calls from a scripted sequence. */
   async commandOutput(script: Script): Promise<string> {
-    for (const { body } of await modelRequests(script.token)) {
-      const outputs = (Array.isArray(body.input) ? body.input : [])
-        .filter((item: any) => String(item?.type ?? '').endsWith('_call_output'))
-        .map((item: any) => (typeof item.output === 'string' ? item.output : contentText(item.output)))
-        .map(commandText)
-      if (outputs.length > 0) return outputs.join('\n')
-    }
-    throw new Error(`the harness returned no command output for script ${script.token}`)
+    const outputs = await model.toolOutputs(script)
+    if (!outputs.length) throw new Error(`the harness returned no command output for script ${script.token}`)
+    return outputs.map(commandText).join('\n')
   },
   /** Ask through the harness's native question tool, then finish after its answer. */
   asks(questions: Question[], text = 'Thanks. The task continued.'): Script {
@@ -310,7 +331,7 @@ function operatorApi(baseUrl: string, key: string) {
 export const api = {
   ...operatorApi(apiUrl, apiKey),
   /** Pauses the thread's sandbox now, as its idle timeout would; returns whether it paused. */
-  async pause(thread: Thread): Promise<boolean> {
+  async pause(thread: Pick<Thread, 'key'>): Promise<boolean> {
     const result = await api.ok('POST', `/api/session/${encodeURIComponent(thread.key)}/pause`)
     return result.paused
   }
@@ -366,6 +387,15 @@ export const cluster = {
     await Bun.write(`${logDir}/${component}-before-restart-${Date.now()}.log`, logs)
     await kubectl({}, 'rollout', 'restart', `deploy/${release}-centaur-${component}`)
     await kubectl({}, 'rollout', 'status', `deploy/${release}-centaur-${component}`, '--timeout=180s')
+    if (component === 'api-rs') {
+      // Rollout readiness is measured inside the cluster. Wait for the
+      // NodePort the suite uses before issuing a non-repeatable workflow POST.
+      await eventually('the restarted API NodePort', turnTimeoutMs, async () => {
+        const response = await fetch(`${apiUrl}/readyz`).catch(() => undefined)
+        await response?.body?.cancel()
+        return response?.ok ? true : undefined
+      })
+    }
   },
   /** What a sandbox's iron-proxy reports applying from proxy-sync, from its management API. */
   async proxyStatus(sandboxId: string): Promise<{ config_hash: string; principal_id: string; last_sync_at: string }> {
@@ -559,14 +589,41 @@ export const workflows = {
   }
 }
 
-/** A principal as iron-control holds it: who a proxy's credentials act for. */
-export type Principal = {
-  foreignId: string
-  name: string
+type Principal = {
+  foreignId: string | null
+  name: string | null
   kind: string
   slackUserId: string | null
   slackTeamId: string | null
   slackEmail: string | null
+}
+
+/** Match the opaque id signed into the cell to its actual Console identity.
+ * Linked Slack users can have a null foreign id. Match their Slack subject
+ * too, and never infer a requester from the expected speaker or their name. */
+async function turnPrincipal(admin: Awaited<ReturnType<typeof consoleSession>>, id: string) {
+  const { data } = await admin.ok('GET', `/api/v1/console/principals/${encodeURIComponent(id)}`)
+  if (data.id !== id || (!data.foreign_id && !data.slack_user_id)) throw new Error(`unidentified principal ${id}`)
+  const rows: Principal[] = await ironControlDb`
+    select p.foreign_id as "foreignId", p.name, p.kind,
+      coalesce(p.slack_user_id, ui.subject) as "slackUserId",
+      coalesce(p.slack_team_id, ui.team_id) as "slackTeamId",
+      coalesce(p.slack_email, u.email) as "slackEmail"
+    from principals p
+    left join users u on u.id = p.console_user_id
+    left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
+    where p.kind = ${data.kind} and p.foreign_id is not distinct from ${data.foreign_id}
+      and coalesce(p.slack_user_id, ui.subject) is not distinct from ${data.slack_user_id}`
+  if (rows.length !== 1 || !rows[0]) throw new Error(`missing or ambiguous principal ${id}`)
+  return rows[0]
+}
+
+export function identityProbe(text: string): Script {
+  return model.runsCell(`return {
+    execution: context.turn.execution_id,
+    principal: context.sandbox.principal_id,
+    requester: context.turn.requester
+  }`, text)
 }
 
 /**
@@ -576,28 +633,29 @@ export type Principal = {
 export const ironControl = {
   /** The console API, called as an operator with the key api-rs administers it with. */
   api: operatorApi(consoleUrl, consoleApiKey),
-  /** The principals a sandbox's proxy acts for: the conversation, and the requester if one is bound. */
-  async proxy(sandboxId: string): Promise<{ principal: Principal; requester: Principal | null }> {
-    const [proxy] = await ironControlDb`
-      select principal_id, requester_principal_id from proxies where name = ${sandboxId}`
-    if (!proxy) throw new Error(`iron-control has no proxy for sandbox ${sandboxId}`)
-    const [principal, requester] = await Promise.all(
-      [proxy.principal_id, proxy.requester_principal_id].map(async id => {
-        if (id === null) return null
-        const [row]: Principal[] = await ironControlDb`
-          select p.foreign_id as "foreignId", p.name, p.kind,
-            coalesce(p.slack_user_id, ui.subject) as "slackUserId",
-            coalesce(p.slack_team_id, ui.team_id) as "slackTeamId",
-            coalesce(p.slack_email, u.email) as "slackEmail"
-          from principals p
-          left join users u on u.id = p.console_user_id
-          left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
-          where p.id = ${id}`
-        return row ?? null
-      })
-    )
-    if (!principal) throw new Error(`proxy for sandbox ${sandboxId} has no principal`)
-    return { principal, requester: requester ?? null }
+  /** The identities the executor actually received in a signed turn.
+   * A subsequent request can replay previous cells. Match the execution. */
+  async turn(script: Script, executionId: string) {
+    const results = (await model.toolOutputs(script)).map(value => JSON.parse(value))
+      .filter(value => value.execution === executionId)
+    if (results.length !== 1 || !results[0].principal || results[0].requester === undefined) {
+      throw new Error(`missing or ambiguous Code Mode identity for ${executionId}`)
+    }
+    const { principal, requester } = results[0]
+    const admin = await consoleSession(consoleAdminEmail, consoleAdminPassword)
+    return {
+      principal: await turnPrincipal(admin, principal),
+      requester: requester === null ? null : await turnPrincipal(admin, requester)
+    }
+  },
+  /** Credentials and SSH grants apply to the workflow agent's proxy principal. */
+  async proxyPrincipalId(sandboxId: string): Promise<string> {
+    const [row] = await ironControlDb`
+      select p.foreign_id from proxies x join principals p on p.id = x.principal_id
+      where x.name = ${sandboxId}`
+    if (!row?.foreign_id) throw new Error(`missing proxy principal for sandbox ${sandboxId}`)
+    const { data } = await this.api.ok('GET', `/api/v1/principals/lookup/${encodeURIComponent(row.foreign_id)}`)
+    return data.id
   },
   /** The UTC timestamp proxy-sync includes in the applied configuration hash. */
   async handAssignedAt(id: string): Promise<string> {
@@ -615,19 +673,17 @@ export const ironControl = {
     const { data } = await this.api.ok('GET', `/api/v1/principals/lookup/${encodeURIComponent(row.foreignId)}`)
     return data.id
   },
-  /** The principal for a Slack user, if iron-control has one. */
-  async slackUser(user: SlackUser): Promise<Principal | undefined> {
-    const [row]: Principal[] = await ironControlDb`
-      select p.foreign_id as "foreignId", p.name, p.kind,
-        coalesce(p.slack_user_id, ui.subject) as "slackUserId",
-        coalesce(p.slack_team_id, ui.team_id) as "slackTeamId",
-        coalesce(p.slack_email, u.email) as "slackEmail"
-      from principals p
-      left join users u on u.id = p.console_user_id
-      left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
-      where p.slack_user_id = ${user.id} or ui.subject = ${user.id}
-      limit 1`
-    return row
+  /** A Slack Connect user must have no stored email on any linked principal. */
+  async hasSlackEmail(user: SlackUser): Promise<boolean> {
+    const [row] = await ironControlDb`
+      select exists (
+        select from principals p
+        left join users u on u.id = p.console_user_id
+        left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
+        where (p.slack_user_id = ${user.id} or ui.subject = ${user.id})
+          and (p.slack_email is not null or u.email is not null)
+      ) as found`
+    return row.found
   }
 }
 
@@ -996,6 +1052,19 @@ export class Thread {
       const execution = executions[index]
       return execution && isTerminal(execution.status) ? execution : undefined
     })
+    const reply = await this.finalReply(index, execution)
+    const sandbox = await sandboxForExecution(this.key, execution.execution_id)
+    const token = this.scripts[index]
+    return {
+      reply: reply.text ?? '',
+      context: replyContext(reply),
+      execution,
+      sandbox,
+      request: token ? (await modelRequests(token))[0] : undefined
+    }
+  }
+
+  private async finalReply(index: number, execution: Execution): Promise<SlackMessage> {
     // A failure names the execution and the replies so far, so it can be read without the stack.
     const seen = `execution ${JSON.stringify(execution)}`
     let lastReplies: SlackMessage[] = []
@@ -1008,35 +1077,12 @@ export class Thread {
     if (replies.length !== 1) {
       throw new Error(`turn ${index + 1} of ${this.key} produced ${replies.length} replies: ${JSON.stringify(replies)}`)
     }
-    const [sandbox]: Sandbox[] = await db`
-      select payload->>'sandbox_id' as id, payload->>'harness_type' as harness,
-        payload->>'sandbox_ready_source' as source
-      from session_events
-      where execution_id = ${execution.execution_id} and event_type = 'session.sandbox_ready'
-      order by event_id desc limit 1`
-    if (!sandbox) throw new Error(`turn ${index + 1} of ${this.key} recorded no ready sandbox; ${seen}`)
-    const token = this.scripts[index]
-    return {
-      reply: replies[0]!.text ?? '',
-      context: (replies[0]!.blocks ?? [])
-        .filter(block => block.type === 'context')
-        .flatMap(block => block.elements ?? [])
-        .map(element => element.text ?? '')
-        .join(' '),
-      execution,
-      sandbox,
-      request: token ? (await modelRequests(token))[0] : undefined
-    }
+    return replies[0]!
   }
 
-  /**
-   * Waits for the next turn of a `nanocode` thread. Those turns run in
-   * centaur-brain and leave no `session_executions` or `session_events` rows,
-   * so the turn's completion and first-token latency come from the session
-   * event stream api-rs proxies from the brain, and its reply from Slack as
-   * nextTurn reads it. A turn must produce exactly one reply.
-   */
-  async nextBrainTurn(): Promise<BrainTurn> {
+  /** Brain runs are observable through the session event stream, even
+   * when a cancelled turn has no reply or overlapping turns share one thread. */
+  async nextBrainExecution() {
     const index = this.turnsSeen++
     const trigger = this.triggers[index]
     if (!trigger) throw new Error(`turn ${index + 1} was never triggered in ${this.key}`)
@@ -1076,35 +1122,32 @@ export class Thread {
       status,
       error: typeof payload?.error === 'string' ? payload.error : null
     }
-    const firstToken = turnEvents.find(event => event.event === 'session.first_token')
-    const latencyMs = firstToken ? JSON.parse(firstToken.data)?.latency_ms : undefined
-    if (typeof latencyMs !== 'number') {
-      throw new Error(`turn ${index + 1} of ${this.key} recorded no first token: ${JSON.stringify(turnEvents)}`)
-    }
-
-    // A failure names the execution and the replies so far, so it can be read without the stack.
-    const seen = `execution ${JSON.stringify(execution)}`
-    let lastReplies: SlackMessage[] = []
-    const replies = await eventually(`reply to turn ${index + 1} of ${this.key}`, renderTimeoutMs, async () => {
-      lastReplies = await this.repliesTo(index)
-      return lastReplies.length > 0 && lastReplies.every(reply => !reply.streaming) ? lastReplies : undefined
-    }).catch(error => {
-      throw new Error(`${error.message}; ${seen}; replies ${JSON.stringify(lastReplies.map(({ ts, text, streaming }) => ({ ts, text, streaming })))}`)
-    })
-    if (replies.length !== 1) {
-      throw new Error(`turn ${index + 1} of ${this.key} produced ${replies.length} replies: ${JSON.stringify(replies)}`)
-    }
-    return { reply: replies[0]!.text ?? '', execution, firstTokenMs: latencyMs }
+    const executionIds = events.filter(event => event.event === 'session.execution_started')
+      .map(eventExecutionId).filter((id): id is string => !!id)
+    const steerIds = events.filter(event =>
+      event.event === 'session.user_message' && JSON.parse(event.data).steered === true
+    ).map(eventExecutionId).filter((id): id is string => !!id)
+    return { index, execution, executionIds, steerIds, turnEvents }
   }
 
-  async nextCancelledExecution(): Promise<Execution> {
-    const index = this.turnsSeen++
-    return eventually(`cancelled execution ${index + 1} of ${this.key}`, turnTimeoutMs, async () => {
-      const execution = (await this.executions())[index]
-      if (!execution || !isTerminal(execution.status)) return undefined
-      if (execution.status !== 'cancelled') throw new Error(`expected cancellation, got ${JSON.stringify(execution)}`)
-      return execution
-    })
+  async nextBrainTurn(): Promise<BrainTurn> {
+    const { index, execution, executionIds, steerIds, turnEvents } = await this.nextBrainExecution()
+    const firstToken = turnEvents.find(event => event.event === 'session.first_token')
+    const firstTokenMs = firstToken ? JSON.parse(firstToken.data)?.latency_ms : undefined
+    if (execution.status === 'completed' && typeof firstTokenMs !== 'number') {
+      throw new Error(`turn ${index + 1} of ${this.key} recorded no first token: ${JSON.stringify(turnEvents)}`)
+    }
+    const reply = await this.finalReply(index, execution)
+    const token = this.scripts[index]
+    return {
+      reply: reply.text ?? '',
+      context: replyContext(reply),
+      execution,
+      firstTokenMs,
+      executionIds,
+      steerIds,
+      request: token ? (await modelRequests(token))[0] : undefined
+    }
   }
 
   /** Every bot message in the conversation so far, oldest first. */
@@ -1201,10 +1244,23 @@ async function modelRequests(token: string): Promise<ModelRequest[]> {
   >
   return recorded.map(({ conversation, ...request }) => {
     const body = request.body
+    // Brain can change effort mid-conversation while keeping the original
+    // top-level setting to preserve the provider's prompt cache.
+    const input: Array<{ type?: string; reasoning?: { effort?: string } }> =
+      Array.isArray(body.input) ? body.input : []
+    const update = input.findLast(item =>
+      item?.type === 'configuration_update' && typeof item.reasoning?.effort === 'string')
+    // Claude uses a system message for inline effort updates.
+    const messages: Array<{ role?: string; output_config?: { effort?: string } }> =
+      Array.isArray(body.messages) ? body.messages : []
+    const system = messages.findLast(item =>
+      item?.role === 'system' && typeof item.output_config?.effort === 'string')
     const history = conversation as Array<{ role?: string; content?: unknown }>
     return {
       ...request,
-      effort: body.reasoning?.effort ?? body.output_config?.effort,
+      effort: request.provider === 'anthropic'
+        ? system?.output_config?.effort ?? body.output_config?.effort
+        : update?.reasoning?.effort ?? body.reasoning?.effort,
       userText: lastBlockText(history.filter(item => item.role === 'user').at(-1)?.content),
       userMessage: contentText(history.filter(item => item.role === 'user').at(-1)?.content),
       assistantTurns: history

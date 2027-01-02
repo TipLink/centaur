@@ -1,0 +1,557 @@
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index cc20d6b46640b5139aeaea80c3aa84f95f71e340..76d3f0f448959a96fc1b0dfbf111dc58630a9bc1 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -765,6 +765,18 @@ async fn live_chat_commands_have_one_placement_and_one_verified_author() {
+         })
+     };
+     let path = f.slack("/messages");
++    let mut unverified = command("unverified");
++    let author = json!({"slack_user_id": "UMISSING0001", "user_id":"UMISSING0001", "slack_home_team_id":TEAM});
++    unverified["messages"][0]["metadata"] = author.clone();
++    unverified["start"]["metadata"] = author;
++    f.send(
++        &path,
++        "test-slackbot-key",
++        &[],
++        Some(&unverified),
++        StatusCode::FORBIDDEN,
++    )
++    .await;
+     let mut mismatch = command("different");
+     mismatch["start"]["idempotency_key"] = json!("wrong");
+     f.as_person(&f.ada, &path, Some(&mismatch), StatusCode::BAD_REQUEST)
+@@ -801,6 +813,15 @@ async fn live_chat_commands_have_one_placement_and_one_verified_author() {
+     *f.status.lock().unwrap() = json!({"running":"exe_other","queued":[],"receipt":{
+         "kind":"start","client_message_id":"one","started_by_api_client":true
+     }});
++    // The machine, visible text and client ID are the same. A different
++    // verified human still cannot retrieve Ada's receipt.
++    f.as_person(
++        &f.grace,
++        &path,
++        Some(&command("one")),
++        StatusCode::BAD_REQUEST,
++    )
++    .await;
+     let replay = f.as_person(&f.ada, &path, Some(&command("one")), OK).await;
+     assert!(replay.get("execution").is_none());
+     assert_eq!(replay["message_ids"], started["message_ids"]);
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index db78d15e307237a8bd5d05aed4382e9e054481bc..b3e89489f5b671ea58a6887d5fa85dd271cc6212 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -1280,6 +1280,16 @@ fn validate_chat_command(
+         return Err(invalid());
+     }
+     if is_slackbot(caller, key) {
++        // A channel event reports the delivery workspace, which may not
++        // be the sender's workspace. Only the Slack profile establishes it.
++        if key.is_shared_room()
++            && metadata_str(Some(&message.metadata), "slack_user_id").is_some()
++            && metadata_str(Some(&message.metadata), "slack_team_id").is_none()
++        {
++            return Err(ApiError::Forbidden(
++                "could not verify the Slack sender".into(),
++            ));
++        }
+         for field in ["slack_team_id", "slack_user_id", "user_id"] {
+             if message.metadata.get(field) != start.metadata.as_ref().and_then(|m| m.get(field)) {
+                 return Err(ApiError::Forbidden(
+@@ -1302,12 +1312,6 @@ async fn append_messages(
+ ) -> Result<Json<AppendMessagesResponse>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
+-    if let Some(start) = &request.start {
+-        validate_chat_command(&thread_key, &caller, &request.messages, start)?;
+-        state
+-            .session_admission()
+-            .check_input_lines(&start.input_lines)?;
+-    }
+     let delegate = api_client
+         .as_deref()
+         .filter(|client| client.user().is_some() || thread_key.as_str().starts_with("slack:"));
+@@ -1333,6 +1337,19 @@ async fn append_messages(
+                 fields.insert("api_client_id".into(), Value::from(caller.identity()));
+             }
+         }
++        // The paired speaker may differ between two requests from the same
++        // machine client. Preserve the verified identity, never the proof.
++        if let Some((viewer, _)) = api_client.as_deref().and_then(|c| c.speaker.as_ref())
++            && let Some(fields) = message.metadata.as_object_mut()
++        {
++            fields.insert("turn_speaker".into(), json!(viewer.principal));
++        }
++    }
++    if let Some(start) = &request.start {
++        validate_chat_command(&thread_key, &caller, &request.messages, start)?;
++        state
++            .session_admission()
++            .check_input_lines(&start.input_lines)?;
+     }
+     // Prove the person exactly as /execute does, so they can steer their own turn.
+     let case_owner;
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index f830ea65ec071153f0c893aec56eb2561f7a006a..3e36d63cb25b77b1f59204c5fefe08ba59a9eb4e 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -652,6 +652,18 @@ pub struct SteeringOutcome {
+     pub steer_id: Option<String>,
+ }
+ 
++impl SteeringOutcome {
++    fn idle() -> Self {
++        Self {
++            status: SteeringStatus::NoActiveExecution,
++            execution_id: None,
++            started_by_api_client: false,
++            reason: None,
++            steer_id: None,
++        }
++    }
++}
++
+ /// Request-scoped proof. The two roles are independent, and neither sets
+ /// the signed requester on a shared turn.
+ #[derive(Clone, Copy)]
+@@ -1960,6 +1972,11 @@ impl SessionRuntime {
+             thread_key = %thread_key,
+             message_count = messages.len(),
+         );
++        let command = if self.caller == SessionCaller::Interactive {
++            single_live_input(messages)
++        } else {
++            None
++        };
+         let result = async {
+             if messages.is_empty() {
+                 return Err(SessionRuntimeError::BadRequest(
+@@ -1989,15 +2006,25 @@ impl SessionRuntime {
+             // input. Reuse this snapshot to target exactly the turn seen.
+             let target = if let Some(brain) = session.as_ref().and_then(|s| self.nanocode_brain(s))
+             {
+-                let status = brain.thread_status(thread_key).await;
+-                if matches!(status, Err(BrainError::Retired)) {
+-                    return Err(BrainError::Retired.into());
+-                }
++                let status = match brain.thread_status(thread_key).await {
++                    // A live command needs a known target before saving it.
++                    Err(error) if command.is_some() || matches!(error, BrainError::Retired) => {
++                        return Err(error.into());
++                    }
++                    status => status,
++                };
+                 Some((brain, status))
+             } else {
+                 None
+             };
+-            let appended = self.store.append_messages(thread_key, messages).await?;
++            let observed = match (command, &target) {
++                (Some((_, id)), Some((_, Ok(status)))) => Some((id, json!(status.running))),
++                _ => None,
++            };
++            let appended = self
++                .store
++                .append_messages(thread_key, messages, observed)
++                .await?;
+             if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
+                 warn!(
+                     component = COMPONENT_SESSION_RUNTIME,
+@@ -2036,10 +2063,19 @@ impl SessionRuntime {
+         };
+         // Session storage and Brain commit independently. A duplicate row
+         // proves only that we saved the text. Only Brain knows its placement.
+-        let keyed = if self.caller == SessionCaller::Interactive && target.is_some() {
+-            keyed_input(thread_key, messages, &appended)
+-        } else {
+-            None
++        let keyed = match (command, &target) {
++            (Some((i, client_id)), Some(_)) => {
++                let scope = brain::caller_idempotency_key(
++                    Some(&messages[i].metadata),
++                    Some(client_id.to_owned()),
++                );
++                Some(KeyedInput {
++                    id: brain::request_id(thread_key, scope.as_deref()),
++                    client_id,
++                    row: &appended[i],
++                })
++            }
++            _ => None,
+         };
+         let mut target = target;
+         let mut steering = None;
+@@ -2052,9 +2088,10 @@ impl SessionRuntime {
+                 ));
+             }
+             let fresh = brain.status_for_input(thread_key, Some(&input.id)).await?;
+-            steering = input.placement(&fresh)?;
+-            // If there is no submission, use normal admission, with fresh
+-            // proof and the same deterministic request ID, exactly once.
++            // A recorded placement always wins, even after the target ends.
++            steering = input
++                .placement(&fresh)?
++                .or_else(|| input.unsubmitted(&fresh));
+             *status = Ok(fresh);
+         }
+         if steering.is_none()
+@@ -3767,13 +3804,7 @@ impl SessionRuntime {
+                 queued_turn_count = status.queued.len(),
+                 "no running brain turn to steer; appended messages were stored only"
+             );
+-            return SteeringOutcome {
+-                status: SteeringStatus::NoActiveExecution,
+-                execution_id: None,
+-                started_by_api_client: false,
+-                reason: None,
+-                steer_id: None,
+-            };
++            return SteeringOutcome::idle();
+         };
+         let mut metadata = metadata.peekable();
+         let first = metadata.peek().copied();
+@@ -3933,13 +3964,7 @@ impl SessionRuntime {
+                 }
+                 Err(error) => {
+                     if error.no_running_turn() {
+-                        return SteeringOutcome {
+-                            status: SteeringStatus::NoActiveExecution,
+-                            execution_id: None,
+-                            started_by_api_client: false,
+-                            reason: None,
+-                            steer_id: None,
+-                        };
++                        return SteeringOutcome::idle();
+                     }
+                     let status = if error.is_rejected() {
+                         SteeringStatus::NotDelivered
+@@ -8713,6 +8738,22 @@ struct KeyedInput<'a> {
+ }
+ 
+ impl KeyedInput<'_> {
++    /// Only the original, still-running task may accept a late steer.
++    /// An idle submission is always its own turn, even if it now queues.
++    fn unsubmitted(&self, status: &ThreadStatus) -> Option<SteeringOutcome> {
++        match self.row.input_target.as_ref() {
++            Some(Value::Null) => Some(SteeringOutcome::idle()),
++            Some(Value::String(id)) if status.running.as_ref() == Some(id) => None,
++            target => Some(SteeringOutcome {
++                status: SteeringStatus::DeliveryUnknown,
++                execution_id: None,
++                started_by_api_client: false,
++                reason: target.is_some().then_some(SteeringReason::TargetEnded),
++                steer_id: Some(self.id.clone()),
++            }),
++        }
++    }
++
+     fn placement(
+         &self,
+         status: &ThreadStatus,
+@@ -8758,23 +8799,13 @@ impl KeyedInput<'_> {
+     }
+ }
+ 
+-fn keyed_input<'a>(
+-    key: &ThreadKey,
+-    messages: &'a [SessionMessageInput],
+-    appended: &'a [AppendedMessage],
+-) -> Option<KeyedInput<'a>> {
+-    let mut live = messages.iter().zip(appended).filter(|(m, _)| live_input(m));
+-    let (message, row) = live.next()?;
++fn single_live_input(messages: &[SessionMessageInput]) -> Option<(usize, &str)> {
++    let mut live = messages.iter().enumerate().filter(|(_, m)| live_input(m));
++    let (index, message) = live.next()?;
+     if live.next().is_some() {
+         return None;
+     }
+-    let client_id = message.client_message_id.as_deref()?;
+-    let id = brain::caller_idempotency_key(Some(&message.metadata), Some(client_id.to_owned()))?;
+-    Some(KeyedInput {
+-        id: brain::request_id(key, Some(&id)),
+-        client_id,
+-        row,
+-    })
++    Some((index, message.client_message_id.as_deref()?))
+ }
+ 
+ fn steering_input_lines<'a>(
+@@ -12072,6 +12103,7 @@ mod tests {
+             message_id: id.to_owned(),
+             inserted: true,
+             same_input: true,
++            input_target: None,
+         });
+ 
+         let (lines, metadata, ids) = steering_input_lines(&thread_key, &messages, &appended, false);
+@@ -14552,20 +14584,21 @@ mod adoption_tests {
+             )
+             .await
+             .unwrap();
+-        let send = async |author: &str, text: &str| {
++        let send_id = async |id: &str, author: &str, text: &str| {
+             runtime
+                 .append_messages_with_steering(
+                     &key,
+                     &[SessionMessageInput {
+-                        client_message_id: Some("live".to_owned()),
++                        client_message_id: Some(id.to_owned()),
+                         role: MessageRole::User,
+                         parts: vec![json!({"type":"text","text":text})],
+-                        metadata: json!({"slack_user_id":author}),
++                        metadata: json!({"slack_user_id":author,"input_target":"exe_next"}),
+                     }],
+                     None,
+                 )
+                 .await
+         };
++        let send = async |author: &str, text: &str| send_id("live", author, text).await;
+         let first = send("U1", "my input").await.unwrap();
+         let steer = first.steering.unwrap();
+         let id = brain::request_id(&key, Some("live"));
+@@ -14608,11 +14641,16 @@ mod adoption_tests {
+             ));
+         }
+         assert_eq!(fake.recorded_turns().len(), 1);
+-        // The append survived, but Brain has no record. Never tell the
+-        // sender "saved" with no disposition, even when the room is idle.
+-        let idle = send("U1", "my input").await.unwrap().steering.unwrap();
+-        assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
+-        assert_eq!(fake.recorded_turns().len(), 1);
++        // No receipt does not mean a different execution can take the
++        // correction. Neither idle nor a changed task is permission to start.
++        for running in [None, Some("exe_next")] {
++            fake.set_thread_status(json!({"running":running,"queued":[]}));
++            let unknown = send("U1", "my input").await.unwrap().steering.unwrap();
++            assert_eq!(unknown.status, SteeringStatus::DeliveryUnknown);
++            assert_eq!(unknown.steer_id, steer.steer_id);
++            assert_eq!(unknown.execution_id, None);
++            assert_eq!(fake.recorded_turns().len(), 1);
++        }
+         fake.set_thread_status(json!({"running":"exe_first","queued":[]}));
+         let recovered = send("U1", "my input").await.unwrap().steering.unwrap();
+         assert_eq!(recovered.steer_id.as_deref(), Some(id.as_str()));
+@@ -14624,6 +14662,67 @@ mod adoption_tests {
+             turns[1].body["input_line"]["client_user_message_id"],
+             first.message_ids[0]
+         );
++        // A known idle snapshot is distinct from missing placement data.
++        fake.set_thread_status(json!({"running":null,"queued":[]}));
++        for _ in 0..2 {
++            let idle = send_id("idle", "U1", "new task").await.unwrap();
++            assert_eq!(
++                idle.steering.unwrap().status,
++                SteeringStatus::NoActiveExecution
++            );
++        }
++        fake.set_thread_status(json!({"running":"exe_next","queued":[]}));
++        let changed = send_id("idle", "U1", "new task").await.unwrap();
++        assert_eq!(
++            changed.steering.unwrap().status,
++            SteeringStatus::NoActiveExecution
++        );
++        // A legacy row or an unavailable status has no trusted target.
++        store
++            .append_messages(
++                &key,
++                &[SessionMessageInput {
++                    client_message_id: Some("legacy".into()),
++                    role: MessageRole::User,
++                    parts: vec![json!({"type":"text","text":"old"})],
++                    metadata: json!({"slack_user_id":"U1","input_target":"exe_next"}),
++                }],
++                None,
++            )
++            .await
++            .unwrap();
++        let legacy = send_id("legacy", "U1", "old").await.unwrap();
++        assert_eq!(
++            legacy.steering.unwrap().status,
++            SteeringStatus::DeliveryUnknown
++        );
++        fake.set_thread_status(json!({"running":"exe_first","queued":[]}));
++        // History is not a command. The first live copy must be able to
++        // supply its own verified speaker and target exactly once.
++        let mut history = SessionMessageInput {
++            client_message_id: Some("prior".into()),
++            role: MessageRole::User,
++            parts: vec![json!({"type":"text","text":"earlier mention"})],
++            metadata: json!({"source":"slackbotv2","action":"history","user_id":"U1"}),
++        };
++        let saved = store
++            .append_messages(&key, &[history.clone()], None)
++            .await
++            .unwrap();
++        assert!(saved[0].input_target.is_none());
++        for (author, target, accepted) in
++            [("U2", "wrong", false), ("U1", "A", true), ("U1", "B", true)]
++        {
++            history.metadata =
++                json!({"source":"slackbotv2","slack_user_id":author,"user_id":author});
++            let rows = store
++                .append_messages(&key, &[history.clone()], Some(("prior", json!(target))))
++                .await
++                .unwrap();
++            assert_eq!(rows[0].same_input, accepted);
++            assert_eq!(rows[0].input_target, accepted.then(|| json!("A")));
++            assert_eq!(rows[0].message_id, saved[0].message_id);
++        }
+         // Even if both readers arrive before a receipt exists, both HTTP
+         // submissions use the same Brain key. The log can accept only one.
+         let (a, b) = tokio::try_join!(send("U1", "my input"), send("U1", "my input")).unwrap();
+diff --git a/crates/centaur-session-sqlx/src/lib.rs b/crates/centaur-session-sqlx/src/lib.rs
+index ffef9e59de6b39b3e1dc836df936d2a28c2d7eb2..ad6ebd0c57c9427e744fe27e668b08125aea6827 100644
+--- a/crates/centaur-session-sqlx/src/lib.rs
++++ b/crates/centaur-session-sqlx/src/lib.rs
+@@ -56,6 +56,9 @@ pub struct AppendedMessage {
+     pub inserted: bool,
+     /// A repeated command must match the original content and ingress identity.
+     pub same_input: bool,
++    /// Server observation at first insert. JSON null means known idle.
++    /// SQL NULL means we cannot prove which task the sender saw.
++    pub input_target: Option<Value>,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -425,6 +428,7 @@ impl PgSessionStore {
+         &self,
+         thread_key: &ThreadKey,
+         messages: &[SessionMessageInput],
++        observed: Option<(&str, Value)>,
+     ) -> Result<Vec<AppendedMessage>, SessionStoreError> {
+         let mut tx = self.pool.begin().await?;
+         let mut appended = Vec::with_capacity(messages.len());
+@@ -432,6 +436,17 @@ impl PgSessionStore {
+         for message in messages {
+             let message_id = prefixed_id("msg");
+             let parts = Value::Array(message.parts.clone());
++            // Only the server can set this fact. The conflict path below
++            // returns the original target without updating it.
++            let mut metadata = message.metadata.clone();
++            if let Some(fields) = metadata.as_object_mut() {
++                fields.remove("input_target");
++                if let Some((id, target)) = &observed
++                    && message.client_message_id.as_deref() == Some(*id)
++                {
++                    fields.insert("input_target".into(), target.clone());
++                }
++            }
+             let row = sqlx::query_as::<_, AppendedMessage>(
+                 r#"
+                 insert into session_messages
+@@ -439,15 +454,27 @@ impl PgSessionStore {
+                 values ($1, $2, $3, $4, $5, $6)
+                 on conflict (thread_key, client_message_id)
+                     where client_message_id is not null
+-                do update set client_message_id = excluded.client_message_id
++                -- Backfill can win the race with live delivery. Only an exact
++                -- Slack history row may acquire its first live attribution.
++                do update set metadata = case
++                    when session_messages.metadata @> '{"source":"slackbotv2","action":"history"}'
++                        and not (session_messages.metadata ? 'input_target')
++                        and excluded.metadata ? 'input_target'
++                        and excluded.metadata->>'source' = 'slackbotv2'
++                        and excluded.metadata->>'slack_user_id' = session_messages.metadata->>'user_id'
++                        and excluded.metadata->>'user_id' = session_messages.metadata->>'user_id'
++                        and session_messages.role = excluded.role and session_messages.parts = excluded.parts
++                        and not (session_messages.metadata ? 'api_client_id' or excluded.metadata ? 'api_client_id')
++                    then excluded.metadata else session_messages.metadata end
+                 returning message_id, message_id = $1 as inserted,
++                    metadata -> 'input_target' as input_target,
+                     -- Compare stable actor fields, not the delivery's trace metadata.
+                     message_id = $1 or (role = $4 and parts = $5
+                         and metadata #> '{speaker,principal_id}' is not distinct from
+                             $6::jsonb #> '{speaker,principal_id}'
+                         and not exists (
+                             select from unnest(array['api_client_id','requester_principal_foreign_id',
+-                                'slack_team_id','slack_user_id','principal_id']) as k
++                                'slack_team_id','slack_user_id','user_id','principal_id','turn_speaker']) as k
+                             where metadata -> k is distinct from $6::jsonb -> k
+                         )) as same_input
+                 "#,
+@@ -457,7 +484,7 @@ impl PgSessionStore {
+             .bind(message.client_message_id.as_deref())
+             .bind(message.role.as_ref())
+             .bind(parts)
+-            .bind(message.metadata.clone())
++            .bind(metadata)
+             .fetch_one(&mut *tx)
+             .await?;
+             appended.push(row);
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 29fe2af9fb0a1904dfca115e32f86df0a9ecee05..e42c6a4074e1cac1b27a9b7c9585319fc147fbcd 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -3025,7 +3025,10 @@ async function syncThreadMessageToSession(
+   const commitMessagesAppended = async (
+     result: { steering?: SlackbotV2AppendSteering } = {}
+   ): Promise<void> => {
+-    if (input.mode === 'execute' && messagesToAppend.some(item => item.id === message.id)) {
++    // Nanocode also submits a forwarded command when the earlier delivery
++    // lost its execution receipt. The history filter does not own placement.
++    if (input.mode === 'execute' && (forwardInput.metadataHarnessType === 'nanocode' ||
++      messagesToAppend.some(item => item.id === message.id))) {
+       steering = result.steering
+     }
+     const latest = (await thread.state) ?? {}
+@@ -3379,6 +3382,14 @@ async function syncThreadMessageToSession(
+     })
+     finishSteeringReaction(input, trace)
+     if (skipExecute) {
++      if (steering?.status === 'delivery_unknown' && message.author.userId) {
++        await withSlackApiTimeout(input.options, 'post delivery notice', () =>
++          thread.postEphemeral(message.author.userId,
++            "I couldn't confirm that Fineas received this message. Check the thread before sending it again.",
++            { fallbackToDM: false })
++        ).catch(error => traceWarn(input.options, 'slackbotv2_delivery_notice_failed', trace,
++          { error: errorMessage(error) }))
++      }
+       if (queuedPendingTurn) schedulePendingTurns(thread, input, trace)
+       recordForward(input.mode, 'complete', traceStartedAtMs)
+       return input.pendingTurn && queuedPendingTurn ? 'deferred' : undefined
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 141f93be5f4710cbf170ddfed066cead5c7bb779..1fa986bcdfff5f2e073614e19dd1001c2a723232 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -6861,6 +6861,41 @@ describe('slackbotv2', () => {
+   describe('answers already submitted by a Slack steer', () => {
+     const nanocode = { defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] }
+ 
++    it('uses the recovered execution when only the forwarded Slack ID survived', async () => {
++      const state = createMemoryState()
++      bot = createTestBot({ state, ...nanocode })
++      codexApi.autoRespond = false
++      const parent = await postUserMessage('Interrupted handoff.')
++      const key = threadKey(parent.ts)
++      const text = `<@${BOT_USER_ID}> resume my request`
++      const mention = await postUserMessage(text, parent.ts)
++      await state.set(`thread-state:${key}`, { forwardedMessageIds: [mention.ts], activeExecution: false })
++      codexApi.nextAppendSteering = { status: 'delivered', reason: 'missed_turn', execution_id: 'exe-saved' }
++      const redelivery = await deliverEvent({
++        type: 'app_mention', user: USER_ID, channel: CHANNEL_ID, team: TEAM_ID,
++        ts: mention.ts, thread_ts: parent.ts, text
++      })
++      await waitFor(() => codexApi.eventRequests.some(req => req.executionId === 'exe-saved'), 4000)
++      codexApi.emitOutputLines(key, sampleCodexOutputLines('Recovered reply.'), 'exe-saved')
++      await redelivery.finished()
++      expect(await bot.drain(3000)).toBe(0)
++      expect(codexApi.eventRequests.every(req => req.executionId === 'exe-saved')).toBeTrue()
++      expect((await threadTexts(parent.ts)).filter(t => t.includes('Recovered reply.'))).toHaveLength(1)
++      expect(codexApi.executes).toHaveLength(0)
++    }, 12000)
++
++    it('privately reports an unresolved placement without starting another execution', async () => {
++      bot = createTestBot(nanocode)
++      const parent = await postUserMessage('The original task has ended.')
++      codexApi.nextAppendSteering = { status: 'delivery_unknown', reason: 'target_ended', steer_id: 'exe-lost' }
++      const mention = await sendMessage(`<@${BOT_USER_ID}> change the amount`, { threadTs: parent.ts })
++      await mention.finished()
++      const notice = slackApi.calls.find(call => call.method === 'chat.postEphemeral')
++      expect(notice?.body).toMatchObject({ user: USER_ID, text: expect.stringContaining("couldn't confirm") })
++      expect(codexApi.executes).toHaveLength(0)
++      expect(codexApi.eventRequests).toHaveLength(0)
++    })
++
+     it.each(['consumed', 'promoted'] as const)(
+       'recovers a lost follow-up response after the parent was rendered (%s)', async outcome => {
+         const state = createMemoryState()

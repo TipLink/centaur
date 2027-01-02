@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "887e636994497ff80825a59e261157ef15ab4c89",
+  "result_tree": "59d7d0c17226079c27f7f66001f40aa62880ba24",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -647,6 +647,150 @@
     {
       "file": "0170-answer-late-dispatch-directions.patch",
       "sha256": "762cfa64dd517ca2cf8341061432cbe3d96cb2da65e4a71ec8039f69569829db"
+    },
+    {
+      "file": "0171-private-account-contract.patch",
+      "sha256": "36c3011c24a3c9580ddfd7b9fd1ba36dcb00c8bab4667d49cfc645b2598e73ad"
+    },
+    {
+      "file": "0172-room-authority-and-approvals.patch",
+      "sha256": "b1eec20e4546fe1109c55fd8432535ab02c8a2bac4661123b19170f626fc6aaa"
+    },
+    {
+      "file": "0173-session-admission-and-control.patch",
+      "sha256": "f1612a98370fbe944066741beae832206429687064e1cc679fdbc1f854a0185f"
+    },
+    {
+      "file": "0174-slack-steering-and-approvals.patch",
+      "sha256": "55e382a4b820dcd1c0bf49c58f28e21538dfff29868641846f02f64932c480f9"
+    },
+    {
+      "file": "0180-slack-harness-selection.patch",
+      "sha256": "60ee2d6a710715eb21afc3f793c7c26fd972724039d4837917b972b8dd7fb06b"
+    },
+    {
+      "file": "0181-share-turn-protocol.patch",
+      "sha256": "f5488780af70fabb24e3970cfc4811a1204b36be70330356120ac454b839c7aa"
+    },
+    {
+      "file": "0182-skip-interactive-workflow-setup.patch",
+      "sha256": "2742ff75f19a0750ae2a69859673b38a49d91c55db296b4030f6884103aede6f"
+    },
+    {
+      "file": "0183-share-cli-question-validation.patch",
+      "sha256": "9e38670e8583edaee772affdacb3b39f270f47c06e019b7f73ef53832b4b8dcf"
+    },
+    {
+      "file": "0184-preserve-retired-slack-threads.patch",
+      "sha256": "424beb872752bed027483029960a496d7684061a109aee1b69dbedaf6d93e28e"
+    },
+    {
+      "file": "0185-isolate-headless-workflow-profiles.patch",
+      "sha256": "2d74d2190d4806bc81438886cd1668d4d610edc8bcb772a01c151fffdfab3cf9"
+    },
+    {
+      "file": "0186-bind-interactive-sessions-to-brain.patch",
+      "sha256": "61e88ed058e9d3e8121d7ffabf52ca93c2dbc0cde963184bb93bef75ecadf915"
+    },
+    {
+      "file": "0187-route-slack-through-nanocode.patch",
+      "sha256": "34d5624f869f4c46984fb5b4124a58d1e2a07c60bc63797519a3559ea9f437a1"
+    },
+    {
+      "file": "0188-retire-new-cli-schedule-pins.patch",
+      "sha256": "44c92668209f8cceb08906507c521ed5cda3fe4027431f5c1e77fca7282b76ec"
+    },
+    {
+      "file": "0189-split-workflow-host-from-agent-toolchain.patch",
+      "sha256": "014b677e76f38825edf29215d812f8ae1163c63ad982af8e85673d3b6257d34d"
+    },
+    {
+      "file": "0190-prove-nanocode-slack-routing.patch",
+      "sha256": "f12e8d807ed17c9490dd5ca42d15f2506258cf6c9bdadc7b6445e2949bc7e84e"
+    },
+    {
+      "file": "0191-verify-cli-credentials-through-workflows.patch",
+      "sha256": "9e72a4926e5764681126948527946070d37adf0a54ed3b97753208a3d88c0427"
+    },
+    {
+      "file": "0192-keep-model-shortcuts-on-brain-and-honor-channel-routing.patch",
+      "sha256": "040d1f06595c44cd1b6302d2964c5e8a2913f10e74c10712a11077a001cf3021"
+    },
+    {
+      "file": "0193-check-native-console-scheduled-delivery.patch",
+      "sha256": "4b825495f25432cecfff0d3fa0b555e6ed8b9ce56d4d57b32fa858cead0bbefe"
+    },
+    {
+      "file": "0194-preserve-authorized-persona-prompts-on-brain.patch",
+      "sha256": "d5c664797f38cd6992e06f2544f88f31383613b4dccb9f451302ed32b7dcb364"
+    },
+    {
+      "file": "0195-remove-slack-image-dependency-on-cli-config.patch",
+      "sha256": "c435b338a6bcb81a603f4fad25f1b0f28d2699346d4d0e937de1373e1fabbde0"
+    },
+    {
+      "file": "0196-check-native-model-selection-and-forward-one-turn-effort.patch",
+      "sha256": "13f9b3c6e3bf32c76e37d088aa83dc15f0db4d614096962079ce0f52e1c4c3f8"
+    },
+    {
+      "file": "0197-exercise-remaining-cli-jobs-through-workflow-hosts.patch",
+      "sha256": "9308b15362614324021cf5628598190bc6ea6e2cd2a1d40f1a9eea8fe41ce648"
+    },
+    {
+      "file": "0198-check-native-questions-identity-and-followups.patch",
+      "sha256": "283304e179a80326a4a58fb730813427139f5aaca7a4e8f8c7718f300ad1a10a"
+    },
+    {
+      "file": "0199-keep-classified-model-choices-on-the-current-engine.patch",
+      "sha256": "ccb929bfedd8938154b8e3a333066f7e9a49552df3ca4af430c7c5f9ce14749b"
+    },
+    {
+      "file": "0200-wait-for-workflow-suspension.patch",
+      "sha256": "58f5231af5ffae7dc7ee10a5157fa478afee5334cde7aa2a8d116134479d849a"
+    },
+    {
+      "file": "0201-attest-slack-room-speaker.patch",
+      "sha256": "f509565a0017b802fc3aacc279b530dfd617b15f2bcd97c80abd139ca4058d2d"
+    },
+    {
+      "file": "0202-upgrade-nanocode-3e89308d.patch",
+      "sha256": "b5fe045c46a661be359706d7eff742c7544d53f1a947323e87235b893f64dd6d"
+    },
+    {
+      "file": "0203-native-team-dispatch.patch",
+      "sha256": "2a1e74c3580108c38522aa54b365fcf281ef7b4d23374bb31e1f60f1a216f739"
+    },
+    {
+      "file": "0204-active-turn-identity.patch",
+      "sha256": "65e5a834eb7f4b7b5122aa98104ddd568d754597c2f61634062bcbc99d265a01"
+    },
+    {
+      "file": "0205-stable-slack-command.patch",
+      "sha256": "fb5a4e6d8488de88973383d2b545ccd1aef4eafb5e62d5605bf47500b213cb8a"
+    },
+    {
+      "file": "0206-recover-input-placement.patch",
+      "sha256": "af58b3a509daaeacf7f7809876deaea0bffb906f51f9c7d949f338351f3e5756"
+    },
+    {
+      "file": "0207-one-chat-command.patch",
+      "sha256": "abc329a8625ecf47936aa95a626a74c3b7d488879190787b85b9364a61418aa1"
+    },
+    {
+      "file": "0208-verified-input-ownership.patch",
+      "sha256": "392625848281bde33ef16b3b5dcdf99748a927c76c185f7e647d5b5350e9decf"
+    },
+    {
+      "file": "0209-bind-original-input-target.patch",
+      "sha256": "3bdc5646ee8c564133ba9c236d8a3585708cc62b14a26f577b3fb05261333637"
+    },
+    {
+      "file": "0210-mark-completed-replay.patch",
+      "sha256": "338db6bbcf1ed543b0fce01ea105e997cfa035853c3f33d064c4ce6b8cf5e21d"
+    },
+    {
+      "file": "0211-close-input-handoff-races.patch",
+      "sha256": "faeb2fad821fff795df47b7ec40ea8fc0b96b44fdf24ced856dd5e09fce8c7e3"
     }
   ]
 }

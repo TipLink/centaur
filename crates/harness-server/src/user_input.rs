@@ -1,52 +1,26 @@
 //! A turn-scoped bridge for native harness questions. The control plane owns
 //! persistence; this map only correlates a live native request with its reply.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+pub(crate) use centaur_session_core::user_input::QUESTION_GUIDANCE;
+use centaur_session_core::user_input::{
+    MAX_USER_INPUT_REQUESTS_PER_TURN, validate_user_input_answers, validate_user_input_questions,
+};
+pub use centaur_session_core::user_input::{
+    UserInputAnswer, UserInputAnswers as Answers, UserInputOption as QuestionOption,
+    UserInputQuestion as Question,
+};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{HarnessServerError, Result};
-
-pub(crate) const QUESTION_GUIDANCE: &str = "When a requester decision is needed to continue, use the native question tool, group related choices, and resume the task after the answers; reuse information already provided.";
-
-pub type Answers = BTreeMap<String, UserInputAnswer>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserInputAnswer {
-    pub answers: Vec<String>,
-}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UserInputResponse {
     pub request_id: String,
     pub execution_id: String,
     pub answers: Answers,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Question {
-    pub id: String,
-    pub header: String,
-    pub question: String,
-    #[serde(default)]
-    pub options: Vec<QuestionOption>,
-    #[serde(default)]
-    pub multi_select: bool,
-    #[serde(default = "yes")]
-    pub allow_other: bool,
-}
-
-fn yes() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuestionOption {
-    pub label: String,
-    #[serde(default)]
-    pub description: String,
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +71,7 @@ impl PendingQuestions {
                 "calling ingress does not support native questions".into(),
             ));
         }
-        validate_questions(&request.questions)?;
+        validate_user_input_questions(&request.questions).map_err(invalid_answer)?;
         if !request.native_id.is_i64()
             && !request
                 .native_id
@@ -108,7 +82,7 @@ impl PendingQuestions {
                 "invalid native user input request id".into(),
             ));
         }
-        if self.pending.len() + self.answered.len() >= 64 {
+        if self.pending.len() + self.answered.len() >= MAX_USER_INPUT_REQUESTS_PER_TURN {
             return Err(HarnessServerError::Protocol(
                 "too many user input requests in one turn".into(),
             ));
@@ -156,31 +130,8 @@ impl PendingQuestions {
         let request = self.pending.get(&response.request_id).ok_or_else(|| {
             HarnessServerError::Protocol("user input request is no longer pending".into())
         })?;
-        if response.answers.len() != request.questions.len() {
-            return invalid_answer();
-        }
-        for question in &request.questions {
-            let Some(answer) = response.answers.get(&question.id) else {
-                return invalid_answer();
-            };
-            if answer.answers.is_empty()
-                || answer.answers.len() > 16
-                || (!question.multi_select && answer.answers.len() != 1)
-            {
-                return invalid_answer();
-            }
-            let mut seen = HashSet::new();
-            for text in &answer.answers {
-                if text.trim().is_empty()
-                    || text.len() > 16_000
-                    || !seen.insert(text)
-                    || (!question.allow_other
-                        && !question.options.iter().any(|option| &option.label == text))
-                {
-                    return invalid_answer();
-                }
-            }
-        }
+        validate_user_input_answers(&request.questions, &response.answers)
+            .map_err(invalid_answer)?;
         Ok(Some(request))
     }
 
@@ -220,41 +171,8 @@ impl PendingQuestions {
     }
 }
 
-fn invalid_answer<T>() -> Result<T> {
-    Err(HarnessServerError::Protocol(
-        "invalid or incomplete user input answers".into(),
-    ))
-}
-
-fn validate_questions(questions: &[Question]) -> Result<()> {
-    let mut ids = HashSet::new();
-    if questions.is_empty() || questions.len() > 4 {
-        return invalid_answer();
-    }
-    for question in questions {
-        if question.id.is_empty()
-            || question.id.len() > 128
-            || !ids.insert(&question.id)
-            || question.question.trim().is_empty()
-            || question.question.len() > 6000
-            || question.header.len() > 200
-            || question.options.len() > 10
-            || (!question.allow_other && question.options.is_empty())
-        {
-            return invalid_answer();
-        }
-        let mut labels = HashSet::new();
-        for option in &question.options {
-            if option.label.trim().is_empty()
-                || option.label.len() > 300
-                || option.description.len() > 2000
-                || !labels.insert(&option.label)
-            {
-                return invalid_answer();
-            }
-        }
-    }
-    Ok(())
+fn invalid_answer(_: String) -> HarnessServerError {
+    HarnessServerError::Protocol("invalid or incomplete user input answers".into())
 }
 
 pub(crate) fn resolved(request_id: &str, reason: &str) -> Value {
@@ -298,7 +216,7 @@ mod tests {
         let mut answer = UserInputResponse {
             request_id: wire["id"].as_str().unwrap().into(),
             execution_id: "execution-2".into(),
-            answers: BTreeMap::from([(
+            answers: Answers::from([(
                 "project".into(),
                 UserInputAnswer {
                     answers: vec!["Custom project".into()],
@@ -325,7 +243,7 @@ mod tests {
         let answer = UserInputResponse {
             request_id: first["id"].as_str().unwrap().into(),
             execution_id: "execution".into(),
-            answers: BTreeMap::new(),
+            answers: Answers::new(),
         };
         assert!(pending.validate_response(&answer).is_err());
         assert_eq!(
@@ -344,7 +262,7 @@ mod tests {
         let mut answer = UserInputResponse {
             request_id: wire["id"].as_str().unwrap().into(),
             execution_id: "execution".into(),
-            answers: BTreeMap::new(),
+            answers: Answers::new(),
         };
         assert!(pending.validate_response(&answer).is_err());
         answer.answers.insert(

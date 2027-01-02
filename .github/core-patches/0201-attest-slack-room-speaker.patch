@@ -1,0 +1,258 @@
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 75764a8525c4f7b84a23c4a40e728aa0d20f10dd..f74895b1bd7b3846a21f0207f367d3282380ef18 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -3027,6 +3027,7 @@ struct CapabilitiesPayload<'a> {
+ 
+ #[derive(Serialize)]
+ struct TurnAttestation<'a> {
++    slack_origin: bool,
+     thread_key: &'a centaur_session_core::ThreadKey,
+     execution_id: &'a str,
+     active: bool,
+@@ -3084,15 +3085,28 @@ async fn sandbox_permissions_show(
+         let active = context.active_turn(&state).await;
+         // Direct subagents share the execution token. Only the executor's
+         // root session may use its live speaker. Older executors omit this.
+-        let speaker = active
++        let root = active
+             .as_ref()
+-            .filter(|_| headers.get("x-centaur-root-cell").is_some_and(|h| h == "1"))
+-            .and_then(|turn| turn.speaker.as_deref());
++            .filter(|_| headers.get("x-centaur-root-cell").is_some_and(|h| h == "1"));
++        let speaker =
++            SandboxContext::attested_speaker(&pool, root.and_then(|turn| turn.speaker.as_deref()))
++                .await?;
++        // An API client can post to the same Slack thread as the same person.
++        // Require the original Slack team and user, never just a missing requester.
++        let slack_origin = claims.requester.is_none()
++            && thread_key.is_shared_room()
++            && thread_key.as_str().starts_with("slack:")
++            && root
++                .filter(|turn| !turn.started_by_api_client)
++                .and_then(|turn| turn.slack_caller.as_ref())
++                .zip(speaker.as_ref())
++                .is_some_and(|(caller, person)| person.matches_slack(caller));
+         Some(TurnAttestation {
++            slack_origin,
+             thread_key,
+             execution_id,
+             active: active.is_some(),
+-            speaker: SandboxContext::attested_speaker(&pool, speaker).await?,
++            speaker,
+             requester: context.attested_requester(&pool).await?,
+         })
+     } else {
+diff --git a/crates/centaur-api-server/src/console/sandbox.rs b/crates/centaur-api-server/src/console/sandbox.rs
+index 5abc13ef18b2be79591bef56cb060bbaf5499c56..953254f891defe22506efbf0db64c30724ba3631 100644
+--- a/crates/centaur-api-server/src/console/sandbox.rs
++++ b/crates/centaur-api-server/src/console/sandbox.rs
+@@ -181,6 +181,13 @@ pub(crate) struct TurnRequester {
+     slack_team_id: Option<String>,
+ }
+ 
++impl TurnRequester {
++    pub(super) fn matches_slack(&self, caller: &centaur_session_core::TurnCaller) -> bool {
++        matches!(caller, centaur_session_core::TurnCaller::Slack { team, user }
++            if self.slack_team_id.as_ref() == Some(team) && self.slack_user_id.as_ref() == Some(user))
++    }
++}
++
+ /// What a successfully authenticated sandbox request carries to its handler.
+ #[derive(Clone, Debug)]
+ pub(crate) struct SandboxBinding {
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index 4d56db84d88cfbf9001dfec5631f05d7c617f097..63e0c366e4a36c9ac5afcb3fea9bbf814e7e7836 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -1537,7 +1537,7 @@ async fn sandbox_permissions_check_turn_claims_before_attesting() {
+     assert_eq!(status, StatusCode::OK);
+     assert_eq!(
+         body["data"]["turn"],
+-        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null, "speaker": null})
++        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null, "speaker": null, "slack_origin": false})
+     );
+ 
+     claims["requester"] = json!(subject_oid);
+@@ -1670,7 +1670,7 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+     assert_eq!(
+         body["data"]["turn"],
+         json!({
+-            "thread_key": key, "execution_id": execution, "active": true, "speaker":null,
++            "thread_key": key, "execution_id": execution, "active": true, "speaker":null, "slack_origin":false,
+             "requester": {"principal_id": requester, "slack_user_id": requester_user, "slack_team_id": "T98765432"}
+         })
+     );
+@@ -1697,7 +1697,34 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+     let turn = live().await;
+     assert_eq!(turn["speaker"], body["data"]["turn"]["requester"]);
+     assert!(turn["requester"].is_null());
+-    running.send_replace(json!({"running":"exe_other","speaker":requester}));
++    // Missing origin (including an older Brain) must never imply Slack.
++    assert_eq!(turn["slack_origin"], false);
++    let native = json!({"running":execution,"speaker":requester,
++        "slack_caller":{"Slack":{"team":team,"user":requester_user}}});
++    running.send_replace(native.clone());
++    let turn = live().await;
++    assert_eq!(turn["slack_origin"], true);
++    assert!(turn["requester"].is_null());
++    assert_eq!(turn["speaker"]["principal_id"], requester);
++    let (_, child) = sandbox_permissions(&app, &shared).await;
++    assert_eq!(child["data"]["turn"]["slack_origin"], false);
++    assert!(child["data"]["turn"]["speaker"].is_null());
++    for (field, value) in [
++        ("started_by_api_client", json!(true)),
++        ("slack_caller", json!({"ApiClient":"acl_paired"})),
++        (
++            "slack_caller",
++            json!({"Slack":{"team":"T2","user":requester_user}}),
++        ),
++        ("slack_caller", json!({"Slack":{"team":team,"user":"U2"}})),
++        ("speaker", Value::Null),
++        ("running", json!("exe_other")),
++    ] {
++        let mut status = native.clone();
++        status[field] = value;
++        running.send_replace(status);
++        assert_eq!(live().await["slack_origin"], false, "{field}");
++    }
+     assert!(live().await["speaker"].is_null());
+     running.send_replace(json!({"running":execution}));
+     assert!(live().await["speaker"].is_null());
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 5909dc680b2b87d4a58198a84d49721f641ca9c5..9b5382fa7a5ea131ea77df6fe544cc456f2e6e35 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -860,13 +860,18 @@ async fn status(
+     .await
+     {
+         Some(Ok(status)) => {
++            use centaur_session_core::TurnCaller;
+             let mut body = json!({"running": status.running, "queued": status.queued});
++            match status.caller {
++                Some(TurnCaller::ApiClient(_)) => body["started_by_api_client"] = json!(true),
++                Some(caller @ TurnCaller::Slack { .. }) if status.speaker.is_some() => {
++                    body["slack_caller"] = json!(caller);
++                }
++                Some(TurnCaller::Slack { .. }) | None => {}
++            }
+             if let Some(speaker) = status.speaker {
+                 body["speaker"] = json!(speaker);
+             }
+-            if status.started_by_api_client {
+-                body["started_by_api_client"] = json!(true);
+-            }
+             if let Some(receipt) = status.receipt {
+                 body["receipt"] = json!(receipt);
+             }
+@@ -3607,6 +3612,7 @@ pub(crate) mod tests {
+                     .await
+                     .unwrap();
+                 assert_eq!(status["running"], "exe_1");
++                assert!(status.get("slack_caller").is_none());
+                 status["speaker"].clone()
+             };
+             assert_eq!(submit("exe_1", Some("prn_ada")).await.0, 200);
+@@ -3691,6 +3697,14 @@ pub(crate) mod tests {
+                 .await
+                 .unwrap();
+             assert_eq!(status["running"], "exe_1");
++            if status["speaker"].is_null() {
++                assert!(status.get("slack_caller").is_none());
++            } else {
++                assert_eq!(
++                    status["slack_caller"],
++                    json!({"Slack":{"team":"T1","user":"U1"}})
++                );
++            }
+             status["speaker"].clone()
+         };
+         let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 77a5b663223f54c1f8aab71daeb26091a6be4c61..6f329e08b2aca838e5c5e548e167d455ae74ba60 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -308,9 +308,9 @@ pub struct ThreadStatus {
+     pub receipt: Option<centaur_session_core::SteerReceipt>,
+     pub running: Option<String>,
+     pub speaker: Option<String>,
++    /// The original ingress remains fixed even if a teammate clears the speaker.
++    pub caller: Option<centaur_session_core::TurnCaller>,
+     pub queued: Vec<String>,
+-    /// Whether an API client submitted the running turn.
+-    pub started_by_api_client: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -874,8 +874,8 @@ impl Brain {
+                         receipt: None,
+                         running: None,
+                         speaker: None,
++                        caller: None,
+                         queued: Vec::new(),
+-                        started_by_api_client: false,
+                     }),
+                     Err(error) => Err(error.into()),
+                 };
+@@ -2261,14 +2261,14 @@ impl Thread {
+             },
+             running: None,
+             speaker: None,
++            caller: None,
+             queued: Vec::new(),
+-            started_by_api_client: false,
+         };
+         for record in pending {
+             match record.state {
+                 TurnState::Running => {
+                     let owner = TurnOrigin::parse(record.metadata.get())?;
+-                    status.started_by_api_client = owner.is_api_client();
++                    status.caller = owner.caller;
+                     if !record.cancel_requested {
+                         status.speaker = owner.speaker;
+                     }
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 31f089aa6f2280b2ac7c40d2b25d187f5b1a5ec9..7b56192fa0ccdee128e11a4f032e3c55058edd3f 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -773,6 +773,9 @@ pub struct ThreadStatus {
+     /// The live human on this execution. Never forward it in a session read.
+     #[serde(default, skip_serializing)]
+     pub speaker: Option<String>,
++    /// Original Slack ingress, for Console to compare to the current speaker.
++    #[serde(default, skip_serializing)]
++    pub slack_caller: Option<centaur_session_core::TurnCaller>,
+     #[serde(default)]
+     pub queued: Vec<String>,
+     /// Whether an API client, not Slack ingress, submitted the running turn.
+@@ -1036,18 +1039,29 @@ mod tests {
+                 receipt: None,
+                 running: Some("exe_running".to_owned()),
+                 speaker: None,
++                slack_caller: None,
+                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
+                 started_by_api_client: true,
+             }
+         );
+ 
++        brain.set_thread_status(json!({
++            "running":"exe_room", "speaker":"prn_ada",
++            "slack_caller":{"Slack":{"team":"T1","user":"U1"}}
++        }));
++        let room = client.thread_status(&thread_key()).await.unwrap();
++        assert!(room.slack_caller.is_some());
++        let public = serde_json::to_value(room).unwrap();
++        assert!(public.get("speaker").is_none());
++        assert!(public.get("slack_caller").is_none());
++
+         // An idle thread has no running turn and no queue.
+         brain.set_thread_status(json!({"running": null, "queued": []}));
+         let idle = client.thread_status(&thread_key()).await.unwrap();
+         assert_eq!(idle, ThreadStatus::default());
+ 
+         let requests = brain.recorded_status_requests();
+-        assert_eq!(requests.len(), 2);
++        assert_eq!(requests.len(), 3); // API client, Slack and idle
+         assert_eq!(requests[0].thread_key, thread_key().as_str());
+     }
+ 

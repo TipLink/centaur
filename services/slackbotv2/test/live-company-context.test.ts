@@ -244,7 +244,7 @@ test.skipIf(!databaseUrl)('writes stuck on a table lock fail fast and leave the 
     expect(rows).toEqual([{ message_ts: '1792186000.000018', text: posted.text }])
   } finally {
     await Promise.all([locker.end(), live.end(), main.end()])
-    await admin.query(`DROP DATABASE ${name} WITH (FORCE)`)
+    await admin.query(`DROP DATABASE ${name}`)
     await admin.end()
   }
 }, 20_000)

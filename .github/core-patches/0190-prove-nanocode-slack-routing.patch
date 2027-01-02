@@ -1,0 +1,129 @@
+diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
+index 143076c8419b9da5cfe5ba01ab7cde3ab9154075..83b83242b1672258aeda6c266fee4cb39a9449b9 100644
+--- a/e2e/lib/index.ts
++++ b/e2e/lib/index.ts
+@@ -1201,10 +1201,15 @@ async function modelRequests(token: string): Promise<ModelRequest[]> {
+   >
+   return recorded.map(({ conversation, ...request }) => {
+     const body = request.body
++    // Brain can change effort mid-conversation while keeping the original
++    // top-level setting to preserve the provider's prompt cache.
++    const update = Array.isArray(body.input)
++      ? body.input.findLast(item => item?.type === 'configuration_update' && typeof item.reasoning?.effort === 'string')
++      : undefined
+     const history = conversation as Array<{ role?: string; content?: unknown }>
+     return {
+       ...request,
+-      effort: body.reasoning?.effort ?? body.output_config?.effort,
++      effort: update?.reasoning.effort ?? body.reasoning?.effort ?? body.output_config?.effort,
+       userText: lastBlockText(history.filter(item => item.role === 'user').at(-1)?.content),
+       userMessage: contentText(history.filter(item => item.role === 'user').at(-1)?.content),
+       assistantTurns: history
+diff --git a/e2e/tests/api.test.ts b/e2e/tests/api.test.ts
+index b100c70c01b680c8d0ea532b741fb58ca4b4b2ba..d4137af1e560e9dcf015caff32cac7d8b9fe4423 100644
+--- a/e2e/tests/api.test.ts
++++ b/e2e/tests/api.test.ts
+@@ -1,25 +1,38 @@
+-// The session API's harness vocabulary: every harness a client may name
+-// creates a session on that harness, and stale names are rejected.
++// The wire format still distinguishes old harnesses from unknown names.
++// Only Nanocode can create a session through the interactive API.
+ import { randomUUID } from 'node:crypto'
+ import { expect, test } from 'bun:test'
+-import { api, releaseSandboxesAfterAll } from '../lib'
++import { api, db } from '../lib'
+ 
+-releaseSandboxesAfterAll()
++const sessionPath = (key: string) => `/api/session/${encodeURIComponent(key)}`
+ 
+-const sessionPath = (suffix: string) =>
+-  `/api/session/${encodeURIComponent(`e2e-api:${randomUUID()}:${suffix}`)}`
++test('both default and explicit interactive sessions start on Brain', async () => {
++  for (const options of [{}, { harness_type: 'nanocode' }]) {
++    const key = `e2e-api:${randomUUID()}:native`
++    const session = await api.ok('POST', sessionPath(key), options)
++    expect(session).toMatchObject({ harness_type: 'nanocode', status: 'idle' })
++    const [stored] = await db`select harness_type, sandbox_id from sessions where thread_key = ${key}`
++    expect(stored?.harness_type).toBe('nanocode')
++    expect(stored?.sandbox_id).toBeNull()
++  }
++}, 30_000)
+ 
+-test('each harness wire value creates a session on that harness', async () => {
++test('a CLI selection cannot create a session, even as a fallback', async () => {
+   for (const harness of ['codex', 'amp', 'claudecode', 'hermes', 'pi', 'omp']) {
+-    const session = await api.ok('POST', sessionPath(harness), { harness_type: harness })
+-    expect({ harness, created: session.harness_type, status: session.status })
+-      .toEqual({ harness, created: harness, status: 'idle' })
++    const key = `e2e-api:${randomUUID()}:${harness}`
++    for (const field of ['harness_type', 'default_harness_type']) {
++      const { status, body } = await api.request('POST', sessionPath(key), { [field]: harness })
++      expect({ field, harness, status }).toEqual({ field, harness, status: 400 })
++      expect(JSON.stringify(body)).toContain('require nanocode')
++      expect(await db`select 1 from sessions where thread_key = ${key}`).toHaveLength(0)
++    }
+   }
+ }, 30_000)
+ 
+ test('a stale harness name is rejected', async () => {
+   for (const harness of ['claude-code', 'nanocodex']) {
+-    const { status } = await api.request('POST', sessionPath(harness), { harness_type: harness })
++    const key = `e2e-api:${randomUUID()}:${harness}`
++    const { status } = await api.request('POST', sessionPath(key), { harness_type: harness })
+     expect({ harness, status }).toEqual({ harness, status: 422 })
+   }
+ }, 30_000)
+diff --git a/e2e/tests/native-routing.test.ts b/e2e/tests/native-routing.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..45c539e516042e999d6d4ac208e6ad628cd0ee83
+--- /dev/null
++++ b/e2e/tests/native-routing.test.ts
+@@ -0,0 +1,48 @@
++// Run on the API-key fixture with the same chat and workflow images.
++// The provider sees the actual Brain settings, independent of the Slack footer.
++import { expect, test } from 'bun:test'
++import { db, eventually, model, slack, turnTimeoutMs } from '../lib'
++
++test('an ordinary Slack conversation stays on Brain across a reasoning change', async () => {
++  const first = model.says('First native answer.')
++  const second = model.says('Second native answer.')
++  const third = model.says('Third native answer.')
++  const thread = await slack.mention('Hello.', first)
++  for (const [script, message] of [
++    [first, ''],
++    [second, '--model gpt-6.3-astra -rsn high Inspect this.'],
++    [third, 'Continue.']
++  ] as const) {
++    if (message) await thread.mention(message, script)
++    const turn = await thread.nextBrainTurn()
++    expect(turn.execution.status).toBe('completed')
++    expect(turn.reply).toBe(script.text)
++    const requests = await model.requests(script)
++    expect(requests).toHaveLength(1)
++    const request = requests[0]!
++    expect(request.effort).toBe(script === second ? 'high' : 'low')
++    if (script !== first) {
++      expect(request.model).toBe('gpt-6.3-astra')
++      expect(request.userText).not.toMatch(/--model|-rsn/)
++      expect(request.assistantTurns).toContain(script === second ? first.text : second.text)
++    }
++  }
++  const [session] = await db`
++    select harness_type, sandbox_id from sessions where thread_key = ${thread.key}`
++  expect(session?.harness_type).toBe('nanocode')
++  expect(session?.sandbox_id).toBeNull()
++  expect(await thread.sandboxes()).toHaveLength(0)
++  expect(await db`select 1 from session_executions where thread_key = ${thread.key}`).toHaveLength(0)
++}, 3 * turnTimeoutMs)
++
++for (const flag of ['--claude', '--codex']) {
++  test(`${flag} cannot start a CLI session or silently switch models`, async () => {
++    const script = model.says('This request must never reach the provider.')
++    const thread = await slack.mention(`${flag} Hello.`, script)
++    const reply = await eventually('the retired harness notice', turnTimeoutMs, async () =>
++      (await thread.botReplies())[0]?.text)
++    expect(reply).toContain('Start a new thread')
++    expect(await model.requests(script)).toHaveLength(0)
++    expect(await db`select 1 from sessions where thread_key = ${thread.key}`).toHaveLength(0)
++  }, turnTimeoutMs)
++}

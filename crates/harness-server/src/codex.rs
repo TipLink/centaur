@@ -505,10 +505,9 @@ fn run_codex_user_turn<W: Write>(
     if let Some(model) = model {
         params["model"] = Value::String(model);
     }
-    // Per-turn reasoning effort (codex `turn/start.effort`), parsed from the
-    // `-rsn` message flag. Values match codex's ReasoningEffort enum
-    // (none|minimal|low|medium|high|xhigh|max|ultra); validation happens upstream.
-    if let Some(reasoning) = reasoning {
+    // Codex retains the last effort on omission or null. Restore the provider's
+    // opening default on unflagged turns so `-rsn` affects just one turn.
+    if let Some(reasoning) = reasoning.or_else(|| codex.default_effort.clone()) {
         params["effort"] = Value::String(reasoning);
     }
 
@@ -656,6 +655,7 @@ fn start_or_resume_thread<W: Write>(
     let id = next_request_id(request_id);
     codex.send_request(id, method, params, traceparent)?;
     let result = codex.read_response_or_forward(id, stdout, None)?;
+    codex.default_effort = result["reasoningEffort"].as_str().map(str::to_owned);
     started_codex_thread_from_response(&result, method)
 }
 
@@ -700,6 +700,7 @@ struct CodexJsonRpcChild {
     /// The provider this app-server was launched on. Codex 0.166+ rejects
     /// resume and input for a thread whose provider differs from it.
     model_provider: String,
+    default_effort: Option<String>,
     questions: PendingQuestions,
     supports_user_input: bool,
 }
@@ -760,6 +761,7 @@ impl CodexJsonRpcChild {
             stdout: stdout_rx,
             citations: CodexCitationFilter::default(),
             model_provider: model_provider.to_owned(),
+            default_effort: None,
             questions: PendingQuestions::new(None, supports_user_input),
             supports_user_input,
         })
@@ -822,7 +824,7 @@ impl CodexJsonRpcChild {
         let mut normalized = Vec::with_capacity(questions.len());
         for question in questions {
             // Slack's normal question surface is not a secret input channel.
-            if question["isSecret"] == true {
+            if question["isSecret"] == true || !question["header"].is_string() {
                 return Ok(false);
             }
             let mut question = question.clone();

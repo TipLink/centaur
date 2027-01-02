@@ -435,9 +435,9 @@ export async function scheduled_task(
  * task for the person who sent the current message instead of the channel: it runs with their
  * permissions and always delivers to their DM (any other `delivery_channel` is refused). It cannot
  * target anyone else, and such tasks are listed and managed from that person's DM, not the channel.
- * Set `harness` (codex, amp, claudecode, nanocode, hermes, pi, omp), `model` (an exact model ID
- * the selected harness serves), or `reasoning` (none, minimal, low, medium, high, xhigh, max,
- * ultra) only when the user names them; omitted, each run uses the deployment defaults.
+ * Omit `harness` for automatic routing. Only `nanocode` can be pinned on a new task, and it
+ * requires an approved destination. Set `model` (an exact model ID) or `reasoning` (none,
+ * minimal, low, medium, high, xhigh, max, ultra) only when the user names them.
  */
 export async function create_scheduled_task(
   args: {
@@ -483,7 +483,8 @@ export async function create_scheduled_task(
  * `cron_expression: ""` or `run_at: ""` to clear a schedule and leave a manual task; setting
  * `run_at` on a recurring task switches it to a one-shot task, and setting `cron_expression` on a
  * one-shot task switches it to recurring. Pass `harness: ""`, `model: ""`, or `reasoning: ""` to
- * go back to the deployment default. Channel tasks always keep delivering to their channel.
+ * go back to the default. Omit `harness` to keep a legacy choice. After clearing or replacing
+ * it, only `nanocode` can be pinned. Channel tasks always keep delivering to their channel.
  */
 export async function update_scheduled_task(
   args: {

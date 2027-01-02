@@ -9,11 +9,11 @@ use thiserror::Error;
 pub struct CreateSessionRequest {
     /// Explicitly requested harness. When omitted, an existing session keeps
     /// its harness; a new session uses its persona's default harness if set,
-    /// otherwise `default_harness_type` (or `codex`).
+    /// otherwise `default_harness_type` (or `nanocode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_type: Option<HarnessType>,
     /// Fallback harness for a new session when `harness_type` is omitted and
-    /// the session's persona does not specify one. Defaults to `codex`.
+    /// the session's persona does not specify one. Defaults to `nanocode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_harness_type: Option<HarnessType>,
     /// Used only when creating the session. The first persisted persona stays
@@ -21,10 +21,8 @@ pub struct CreateSessionRequest {
     /// falls back to the eligible deployment default or no persona.
     pub persona_id: Option<String>,
     pub metadata: Option<Value>,
-    /// What to do when the session already exists on a different harness.
-    /// Omitted or `reject`: fail with 409. `restart`: stop the old sandbox and
-    /// restart the thread on the requested harness (the new harness starts
-    /// with no conversational memory).
+    /// Accepted for wire compatibility. The interactive API never restarts
+    /// a session on a different harness or discards its history.
     #[serde(default)]
     pub on_harness_conflict: Option<OnHarnessConflict>,
     /// API clients only: the principal (OID or foreign ID) a new session runs
@@ -128,14 +126,21 @@ pub struct GithubThreadContext {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AppendMessagesRequest {
     pub messages: Vec<SessionMessageInput>,
+    /// One live chat command. Core starts this turn only when the live
+    /// message could not join a running turn. Absent for history and imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<ExecuteSessionRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AppendMessagesResponse {
     pub ok: bool,
     pub message_ids: Vec<String>,
-    /// Whether the appended user messages steered an active execution.
-    /// Omitted when the append inserted no new user message.
+    /// The new turn when Core started one for this input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecuteSessionResponse>,
+    /// The original placement, including a private-turn reason if the
+    /// command had to start independently. Absent for passive history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering: Option<SteeringOutcome>,
 }
@@ -172,6 +177,9 @@ pub struct ExecuteSessionResponse {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InterruptSessionExecutionRequest {
+    /// Stop only this execution. Without it, stop whichever one is running.
+    #[serde(default)]
+    pub execution_id: Option<String>,
     pub reason: Option<String>,
     /// The chat user asking, as trusted ingress names them. Ignored from others.
     #[serde(default)]

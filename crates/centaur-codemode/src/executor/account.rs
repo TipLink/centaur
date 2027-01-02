@@ -13,7 +13,7 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
 use centaur_codemode_protocol::{
-    account::Operation,
+    account::{Action, Chat, Operation, Plan, Resolved},
     token::{ApprovedCall, ReadPass, bearer},
 };
 use reqwest::{Client, RequestBuilder};
@@ -21,25 +21,26 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
+fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Resolved> {
     let mut digest = Sha256::new();
     digest.update(claims.id().as_bytes());
     digest.update(raw.as_bytes());
     if hex::encode(digest.finalize()) != claims.payload_hash {
         return None;
     }
-    Operation::resolve(raw, &claims.binding).filter(|op| !op.reads_slack())
+    // An approval alone never brings private content into another chat.
+    Operation::resolve(raw, &claims.binding).filter(|op| {
+        op.action
+            .plan(Chat::from_thread(&claims.thread_key))
+            .decision()
+            .is_some()
+    })
 }
 
-/// A pass reads Slack history as its owner, and only its own channel if it names one.
-fn readable(pass: &ReadPass, raw: &str) -> Option<Operation> {
-    Operation::resolve(raw, &pass.binding).filter(|op| {
-        op.reads_slack()
-            && pass
-                .channel
-                .as_ref()
-                .is_none_or(|name| op.value()["channel_name"] == *name)
-    })
+/// The verifier only accepts passes for personal chats. A pass cannot authorize a write.
+fn readable(pass: &ReadPass, raw: &str) -> Option<Resolved> {
+    Operation::resolve(raw, &pass.binding)
+        .filter(|op| op.action.plan(Chat::from_thread(&pass.thread_key)) == Plan::ReadPass)
 }
 
 pub(super) async fn execute(State(state): State<AppState>, request: Request) -> Response {
@@ -80,10 +81,22 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) -> 
     let Ok(client) = state.engine.approved_client(&state.proxy_url, auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match invoke(&client, operation.value()).await {
+    let thread = approval
+        .map(|claims| claims.thread_key)
+        .or(pass.map(|pass| pass.thread_key));
+    let result = invoke(&client, &operation.action, operation.value()).await;
+    match thread
+        .zip(result)
+        .and_then(|(thread, result)| reply(&thread, result))
+    {
         Some(result) => Json(result).into_response(),
         None => StatusCode::BAD_GATEWAY.into_response(),
     }
+}
+
+/// A personal chat gets the whole result. Every other chat gets a receipt.
+fn reply(thread: &str, result: Value) -> Option<Value> {
+    Chat::from_thread(thread).result(result)
 }
 
 async fn read(request: RequestBuilder) -> Option<Value> {
@@ -183,24 +196,30 @@ fn slack_url(op: &Value, api: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
-async fn invoke(client: &Client, op: &Value) -> Option<Value> {
-    let url = op["url"].as_str()?;
-    if op["display"]["service"] == "Gmail" {
-        let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
-        let reading = method == reqwest::Method::GET;
-        let request = client.request(method, url);
-        let result = read(if reading {
-            request
-        } else {
-            request.json(&op["payload"])
-        })
-        .await?;
-        if url.ends_with("/send") {
-            return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
+async fn invoke(client: &Client, action: &Action, op: &Value) -> Option<Value> {
+    let api = "https://slack.com/api/";
+    match action {
+        Action::SlackSend { .. } => slack_send(client, op, api).await,
+        Action::SlackHistory { .. } => Some(slack_history(client, op, api).await),
+        Action::ReadDraft { .. }
+        | Action::CreateDraft { .. }
+        | Action::ReplaceDraft { .. }
+        | Action::SendEmail { .. } => {
+            let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
+            let request = client.request(method, op["url"].as_str()?);
+            let reading = matches!(action, Action::ReadDraft { .. });
+            let result = read(if reading {
+                request
+            } else {
+                request.json(&op["payload"])
+            })
+            .await?;
+            if matches!(action, Action::SendEmail { .. }) {
+                return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
+            }
+            draft_summary(&result, reading)
         }
-        return draft_summary(&result, reading);
     }
-    slack_call(client, op, "https://slack.com/api/").await
 }
 
 /// Find the named channel with the owner's own access. An error is the reason
@@ -353,14 +372,6 @@ async fn slack_history(client: &Client, op: &Value, api: &str) -> Value {
     json!({"read":true,"channel":channel_summary(&channel),"messages":messages,"complete":complete,"before":before})
 }
 
-async fn slack_call(client: &Client, op: &Value, api: &str) -> Option<Value> {
-    if op["method"] == "POST" {
-        slack_send(client, op, api).await
-    } else {
-        Some(slack_history(client, op, api).await)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,7 +475,7 @@ mod tests {
         let local = format!("http://{}/", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = Client::builder().no_proxy().build().unwrap();
-        let result = slack_call(&client, op.value(), &local).await;
+        let result = slack_send(&client, op.value(), &local).await;
         task.abort();
         let (lookups, posts) = (lookups.lock().unwrap(), posts.lock().unwrap());
         (result, lookups.clone(), posts.clone())
@@ -636,6 +647,119 @@ mod tests {
         assert_eq!(posts.len(), 1);
     }
 
+    /// One chat of each kind. Only the first is personal.
+    const CHATS: [&str; 6] = [
+        "api:acl_test:p:mine",
+        "api:acl_test:s:room",
+        "api:acl_test:case:case1:inq_1",
+        "slack:T1:C1:1.1",
+        "slack:T1:D1:1.1",
+        "unknown",
+    ];
+
+    #[tokio::test]
+    async fn only_a_personal_chat_learns_why_a_channel_is_unavailable() {
+        let mut private = channel(false);
+        private["is_private"] = json!(true);
+        let mut second = channel(false);
+        second["id"] = json!("C9");
+        for (channels, reason) in [
+            (vec![], "not_found"),
+            (vec![private], "not_allowed"),
+            (vec![channel(false), second], "ambiguous"),
+        ] {
+            let page = json!({"ok":true,"channels":channels});
+            let op = send(None, false);
+            let (result, _, posts) = deliver(&op, Value::Null, vec![page], receipt()).await;
+            assert!(posts.is_empty(), "{reason}");
+            for chat in CHATS {
+                let told = if chat == CHATS[0] {
+                    reason
+                } else {
+                    "channel_unavailable"
+                };
+                let result = result.clone().and_then(|result| reply(chat, result));
+                assert_eq!(result, refusal(told), "{chat}");
+            }
+        }
+    }
+
+    /// Answer one Gmail call from a fake mailbox, and return its result with
+    /// every request it made.
+    async fn gmail(
+        action: &Value,
+        status: StatusCode,
+        answer: &Value,
+    ) -> (Option<Value>, Vec<String>) {
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (seen, answer) = (calls.clone(), answer.clone());
+        let app = axum::Router::new().fallback(move |request: Request| async move {
+            let call = format!("{} {}", request.method(), request.uri().path());
+            seen.lock().unwrap().push(call);
+            (status, Json(answer))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let action: Action = serde_json::from_value(action.clone()).unwrap();
+        let op = Operation::gmail("me@example.org", action.clone()).unwrap();
+        let mut op = op.value().clone();
+        let url = op["url"].as_str().unwrap();
+        let url = url.replace("https://gmail.mtls.googleapis.com", &local);
+        op["url"] = json!(url);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let result = invoke(&client, &action, &op).await;
+        task.abort();
+        let calls = calls.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    #[tokio::test]
+    async fn only_a_personal_chat_gets_private_text_from_gmail() {
+        let saved = json!({"id":"r-1","snippet":"private text","message":{"payload":{
+            "headers":[{"name":"Bcc","value":"hidden@example.org"}],
+            "mimeType":"text/plain","body":{"data":URL_SAFE_NO_PAD.encode("private text")}}}});
+        let failed = json!({"error":{"message":"private text"}});
+        let draft = json!({"draft_id":"r-1"});
+        let sent = json!({"sent":true,"message_id":"r-1"});
+        let whole = json!({"draft_id":"r-1","plain_text":"private text",
+            "headers":[{"name":"bcc","value":"hidden@example.org"}]});
+        let new = json!({"to":"to@example.org","subject":"Hello","body":"Hello"});
+        for (action, id, call, personal, others) in [
+            ("read_draft", true, "GET drafts/one", &whole, &draft),
+            ("create_draft", false, "POST drafts", &draft, &draft),
+            ("replace_draft", true, "PUT drafts/one", &draft, &draft),
+            ("send_email", false, "POST messages/send", &sent, &sent),
+            ("send_email", true, "POST drafts/send", &sent, &sent),
+        ] {
+            let mut input = if action == "read_draft" {
+                json!({})
+            } else {
+                new.clone()
+            };
+            input["action"] = json!(action);
+            if id {
+                input["draft_id"] = json!("one");
+            }
+            for (status, answer) in [
+                (StatusCode::OK, &saved),
+                (StatusCode::OK, &failed),
+                (StatusCode::FORBIDDEN, &failed),
+            ] {
+                let (result, calls) = gmail(&input, status, answer).await;
+                // A write never reads the draft first.
+                assert_eq!(calls, [call.replace(' ', " /gmail/v1/users/me/")]);
+                for chat in CHATS {
+                    let shown = if chat == CHATS[0] { personal } else { others };
+                    let expected = (*answer == saved).then(|| shown.clone());
+                    let result = result.clone().and_then(|result| reply(chat, result));
+                    assert_eq!(result, expected, "{action} in {chat}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_approval_covers_only_its_own_channel() {
         let grant = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","send":true});
@@ -720,7 +844,7 @@ mod tests {
         let local = format!("http://{}/", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = Client::builder().no_proxy().build().unwrap();
-        let result = slack_call(&client, op.value(), &local).await.unwrap();
+        let result = slack_history(&client, op.value(), &local).await;
         task.abort();
         let queries = queries.lock().unwrap().clone();
         (result, queries)

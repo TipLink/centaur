@@ -1,0 +1,175 @@
+diff --git a/services/sandbox/entrypoint.sh b/services/sandbox/entrypoint.sh
+index 927d273bb759752cdfacd513ce78900c476436e5..ab40ea6e420a43b70312489022d21335ae578d8d 100644
+--- a/services/sandbox/entrypoint.sh
++++ b/services/sandbox/entrypoint.sh
+@@ -6,8 +6,8 @@ FIREWALL_HOSTNAME="${FIREWALL_HOST:-firewall}"
+ STATE_DIR="${CENTAUR_STATE_DIR:-$HOME_DIR/state}"
+ 
+ # api-rs sets CENTAUR_WORKLOAD=workflow-host on sandboxes that only run
+-# workflow_host.py. A workflow dispatches agent turns through the API. It can
+-# still run brokered headless Claude jobs here, so keep Claude and tool setup.
++# workflow_host.py. It dispatches agent turns through the API. Headless
++# Claude jobs create their own private HOME and config for each invocation.
+ AGENT_SETUP=1
+ if [ "${CENTAUR_WORKLOAD:-}" = "workflow-host" ]; then
+     AGENT_SETUP=0
+@@ -58,14 +58,14 @@ if [ -n "${TOOL_DIRS:-}" ]; then
+ fi
+ 
+ if [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ]; then
+-    mkdir -p "$STATE_DIR/workspace" "$STATE_DIR/uploads" "$STATE_DIR/branches" "$STATE_DIR/claude"
+-    rm -rf "$HOME_DIR/.claude" "$HOME_DIR/uploads" "$HOME_DIR/branches"
+-    ln -s "$STATE_DIR/claude" "$HOME_DIR/.claude"
++    mkdir -p "$STATE_DIR/workspace" "$STATE_DIR/uploads" "$STATE_DIR/branches"
++    rm -rf "$HOME_DIR/uploads" "$HOME_DIR/branches"
+     ln -s "$STATE_DIR/uploads" "$HOME_DIR/uploads"
+     ln -s "$STATE_DIR/branches" "$HOME_DIR/branches"
+     if [ "$AGENT_SETUP" = "1" ]; then
+-        mkdir -p "$STATE_DIR/codex" "$STATE_DIR/pi" "$STATE_DIR/omp"
+-        rm -rf "$HOME_DIR/.codex" "$HOME_DIR/.pi" "$HOME_DIR/.omp"
++        mkdir -p "$STATE_DIR/claude" "$STATE_DIR/codex" "$STATE_DIR/pi" "$STATE_DIR/omp"
++        rm -rf "$HOME_DIR/.claude" "$HOME_DIR/.codex" "$HOME_DIR/.pi" "$HOME_DIR/.omp"
++        ln -s "$STATE_DIR/claude" "$HOME_DIR/.claude"
+         ln -s "$STATE_DIR/codex" "$HOME_DIR/.codex"
+         ln -s "$STATE_DIR/pi" "$HOME_DIR/.pi"
+         ln -s "$STATE_DIR/omp" "$HOME_DIR/.omp"
+@@ -369,20 +369,19 @@ PYEOF
+     # Optional enrichment: never block sandbox startup on the model catalog.
+     configure-codex-models "$HOME_DIR/.codex/config.toml" \
+         || echo "configure-codex-models failed; using Codex's bundled model catalog" >&2
+-fi
+ 
+-# ── Claude Code settings ────────────────────────────────────────────────────
+-mkdir -p "$HOME_DIR/.claude"
+-if [ -f "$HARNESS_CONFIG_DIR/claude/settings.json" ]; then
+-    cp "$HARNESS_CONFIG_DIR/claude/settings.json" "$HOME_DIR/.claude/settings.json"
+-fi
++    # ── Claude Code settings ────────────────────────────────────────────────────
++    mkdir -p "$HOME_DIR/.claude"
++    if [ -f "$HARNESS_CONFIG_DIR/claude/settings.json" ]; then
++        cp "$HARNESS_CONFIG_DIR/claude/settings.json" "$HOME_DIR/.claude/settings.json"
++    fi
+ 
+-# CLAUDE_SETTINGS_OVERLAY: deep-merge an operator-supplied JSON fragment over the
+-# baked settings.json (symmetric to CODEX_CONFIG_OVERLAY), so a deployment can
+-# configure Claude Code via sandbox.extraEnv without forking the image. Unset is
+-# a no-op; invalid JSON is ignored.
+-if [ -n "${CLAUDE_SETTINGS_OVERLAY:-}" ]; then
+-    CLAUDE_SETTINGS_PATH="$HOME_DIR/.claude/settings.json" python3 - <<'PYEOF'
++    # CLAUDE_SETTINGS_OVERLAY: deep-merge an operator-supplied JSON fragment over the
++    # baked settings.json (symmetric to CODEX_CONFIG_OVERLAY), so a deployment can
++    # configure Claude Code via sandbox.extraEnv without forking the image. Unset is
++    # a no-op; invalid JSON is ignored.
++    if [ -n "${CLAUDE_SETTINGS_OVERLAY:-}" ]; then
++        CLAUDE_SETTINGS_PATH="$HOME_DIR/.claude/settings.json" python3 - <<'PYEOF'
+ import json
+ import os
+ import sys
+@@ -408,6 +407,7 @@ def _deep_merge(b, o):
+ path.parent.mkdir(parents=True, exist_ok=True)
+ path.write_text(json.dumps(_deep_merge(base, overlay), indent=2) + "\n")
+ PYEOF
++    fi
+ fi
+ 
+ # CLAUDE_CODE_AUTH_MODE selects how Claude Code authenticates with the upstream
+@@ -427,7 +427,7 @@ case "$CLAUDE_CODE_AUTH_MODE" in
+         ;;
+     access_token)
+         unset ANTHROPIC_API_KEY
+-        if [ -f /etc/centaur/claude-credentials.default.json ]; then
++        if [ "$AGENT_SETUP" = "1" ] && [ -f /etc/centaur/claude-credentials.default.json ]; then
+             cp /etc/centaur/claude-credentials.default.json "$HOME_DIR/.claude/.credentials.json"
+             chmod 600 "$HOME_DIR/.claude/.credentials.json"
+         fi
+diff --git a/services/sandbox/install_tool_shims.py b/services/sandbox/install_tool_shims.py
+index a3617758a17e376e60f7ca77244e802df220f381..c51bccc15f203e429654218ed8148a4428741e79 100644
+--- a/services/sandbox/install_tool_shims.py
++++ b/services/sandbox/install_tool_shims.py
+@@ -403,7 +403,7 @@ def _refresh_skill_dirs(workspace_dir: Path) -> int:
+     for skills_src in _skill_sources():
+         copied += _copy_skill_dir(skills_src, workspace_skills)
+ 
+-    if workspace_skills.is_dir():
++    if workspace_skills.is_dir() and os.environ.get("CENTAUR_WORKLOAD") != "workflow-host":
+         claude_dir = workspace_dir / ".claude"
+         claude_dir.mkdir(parents=True, exist_ok=True)
+         claude_skills = claude_dir / "skills"
+diff --git a/services/sandbox/test_entrypoint.py b/services/sandbox/test_entrypoint.py
+index efc1128dbfc5a126c21dac50b22ad4f2cad527f9..46ff7f75503986dc61609a47809b23e167d09470 100644
+--- a/services/sandbox/test_entrypoint.py
++++ b/services/sandbox/test_entrypoint.py
+@@ -69,7 +69,6 @@ class EntrypointTest(unittest.TestCase):
+         workspace = (home / "state" if persistent else home) / "workspace"
+         self.assertEqual(result.stdout.strip(), str(workspace))
+         self.assertTrue((home / ".ready").is_file())
+-        self.assertTrue((home / ".claude" / "settings.json").is_file())
+         adc = home / ".config" / "gcloud" / "application_default_credentials.json"
+         self.assertTrue(adc.is_file())
+ 
+@@ -85,24 +84,29 @@ class EntrypointTest(unittest.TestCase):
+             with self.subTest(env=env):
+                 seen, home = self._boot(env)
+                 self.assertEqual(seen, AGENT_ONLY | SHARED)
++                self.assertTrue((home / ".claude" / "settings.json").is_file())
+                 self.assertTrue((home / ".codex" / "config.toml").is_file())
+                 self.assertTrue((home / ".config/amp/settings.json").is_file())
+                 self.assertTrue((home / ".pi/agent/models.json").is_file())
+ 
+     def test_workflow_host_skips_agent_only_setup(self) -> None:
+-        seen, home = self._boot({"CENTAUR_WORKLOAD": "workflow-host"})
++        seen, home = self._boot({
++            "CENTAUR_WORKLOAD": "workflow-host",
++            "CLAUDE_CODE_AUTH_MODE": "access_token",
++            "CLAUDE_SETTINGS_OVERLAY": '{"env":{"TEST":"synthetic"}}',
++        })
+         self.assertEqual(seen, SHARED)
+         self.assertFalse((home / ".codex" / "config.toml").exists())
+-        for path in (".codex", ".hermes", ".config/amp", ".pi", ".omp"):
++        for path in (".claude", ".codex", ".hermes", ".config/amp", ".pi", ".omp"):
+             self.assertFalse((home / path).exists(), path)
+ 
+     def test_persistent_workflow_host_keeps_shared_state_without_agent_profiles(self) -> None:
+         for workload in ("agent", "workflow-host"):
+             with self.subTest(workload=workload):
+                 _, home = self._boot({"CENTAUR_WORKLOAD": workload}, persistent=True)
+-                for name in (".claude", "uploads", "branches"):
++                for name in ("uploads", "branches"):
+                     self.assertEqual((home / name).readlink(), home / "state" / name.lstrip("."))
+-                for name in ("codex", "pi", "omp"):
++                for name in ("claude", "codex", "pi", "omp"):
+                     profile = home / f".{name}"
+                     target = home / "state" / name
+                     if workload == "agent":
+diff --git a/services/sandbox/test_install_tool_shims.py b/services/sandbox/test_install_tool_shims.py
+index 773ffa25cbd5f9e55d247fb8d57802fef88d8940..215b381f31d4f74cd9e2d054efe798d141ea3c84 100644
+--- a/services/sandbox/test_install_tool_shims.py
++++ b/services/sandbox/test_install_tool_shims.py
+@@ -14,6 +14,27 @@ from unittest import mock
+ import install_tool_shims
+ 
+ 
++class WorkspaceSkillsTest(unittest.TestCase):
++    def test_only_agent_workspaces_get_a_claude_profile(self) -> None:
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            source = root / "skills"
++            (source / "example").mkdir(parents=True)
++            (source / "example" / "SKILL.md").write_text("fixture")
++            for workload in ("agent", "workflow-host"):
++                workspace = root / workload
++                with mock.patch.dict(os.environ, {"CENTAUR_WORKLOAD": workload}), mock.patch.object(
++                    install_tool_shims, "_skill_sources", return_value=[source]
++                ):
++                    self.assertEqual(install_tool_shims._refresh_skill_dirs(workspace), 1)
++                skills = workspace / ".agents" / "skills"
++                self.assertEqual((skills / "example" / "SKILL.md").read_text(), "fixture")
++                if workload == "agent":
++                    self.assertEqual((workspace / ".claude" / "skills").resolve(), skills)
++                else:
++                    self.assertFalse((workspace / ".claude").exists())
++
++
+ class CopyPublishedToolsTest(unittest.TestCase):
+     def test_copies_tool_dirs_and_skips_duplicate_names(self) -> None:
+         with tempfile.TemporaryDirectory() as tmp:

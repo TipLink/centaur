@@ -11,13 +11,12 @@ import {
   ironControl,
   model,
   releaseSandboxesAfterAll,
-  slack,
-  turnTimeoutMs,
-  type Script,
-  type Thread
+  turnTimeoutMs
 } from '../lib'
+import { agentWorkflow } from '../lib/workflows'
 
 releaseSandboxesAfterAll()
+const newAgent = agentWorkflow('credential')
 
 const consoleApi = ironControl.api
 // The model server serves the echo path on the provider hosts.
@@ -25,7 +24,7 @@ const ECHO_HOST = 'api.openai.com'
 // Marks the secrets this file creates, so they can be found and removed.
 const LABELS = { e2e: 'credential-swap' }
 
-// A failed run must not leave its grant on the channel principal.
+// A failed run must not leave its grant on the workflow session.
 async function removeSwappedSecrets(): Promise<void> {
   const { data } = await consoleApi.ok('GET', '/api/v1/static_secrets?labels[e2e]=credential-swap&limit=200')
   for (const secret of data) await consoleApi.ok('DELETE', `/api/v1/static_secrets/${secret.id}`)
@@ -48,32 +47,25 @@ async function waitForSyncsAfterChange(sandboxId: string): Promise<void> {
 test('granted, rotated, and revoked credentials reach a running sandbox', async () => {
   await removeSwappedSecrets()
 
-  /** Runs a turn whose model curls the echo path; returns the credential it carried. */
-  const echoedCredential = async (send: (script: Script) => Promise<Thread>): Promise<string | undefined> => {
+  const thread = newAgent()
+  const echoedCredential = async () => {
     const match = randomUUID().slice(0, 8)
     const script = model.runs(`curl -fsS https://${ECHO_HOST}/_e2e/echo/${match}`, 'Checked.')
-    const turn = await (await send(script)).nextTurn()
+    const turn = await thread.turn(script)
     expect(turn.reply).toBe('Checked.')
     const echoes = await model.echoes(match)
     expect(echoes).toHaveLength(1)
-    return echoes[0]
+    return { credential: echoes[0], sandbox: turn.sandbox }
   }
 
-  let thread: Thread | undefined
-  expect(await echoedCredential(async script => {
-    thread = await slack.mention('--codex Check the credential.', script)
-    return thread
-  })).toBeUndefined()
-  const [sandbox] = await thread!.sandboxes()
+  const { credential, sandbox } = await echoedCredential()
+  expect(credential).toBeUndefined()
   const credentialAfter = async (change: () => Promise<unknown>): Promise<string | undefined> => {
     await change()
-    await waitForSyncsAfterChange(sandbox!.id)
-    const credential = await echoedCredential(async script => {
-      await thread!.mention('Check it again.', script)
-      return thread!
-    })
-    expect((await thread!.sandboxes()).map(({ id }) => id)).toEqual([sandbox!.id])
-    return credential
+    await waitForSyncsAfterChange(sandbox.id)
+    const after = await echoedCredential()
+    expect(after.sandbox.id).toBe(sandbox.id)
+    return after.credential
   }
 
   const foreignId = `e2e-credential-swap-${randomUUID().slice(0, 8)}`
@@ -86,18 +78,14 @@ test('granted, rotated, and revoked credentials reach a running sandbox', async 
         rules: [{ host: ECHO_HOST, paths: ['/_e2e/echo/*'] }]
       }
     })
-  const { principal } = await ironControl.proxy(sandbox!.id)
-  const { data: principalRecord } = await consoleApi.ok(
-    'GET',
-    `/api/v1/principals/lookup/${encodeURIComponent(principal.foreignId)}`
-  )
+  const principalId = await ironControl.proxyPrincipalId(sandbox.id)
 
   const granted = `e2e-granted-${randomUUID().slice(0, 8)}`
   let grantId = ''
   expect(await credentialAfter(async () => {
     const { data: secret } = await upsertSecret(granted)
     const { data: grant } = await consoleApi.ok('POST', '/api/v1/grants', {
-      data: { principal_id: principalRecord.id, static_secret_id: secret.id }
+      data: { principal_id: principalId, static_secret_id: secret.id }
     })
     grantId = grant.id
   })).toBe(granted)
